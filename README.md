@@ -29,7 +29,7 @@ Manual: `cp .env.example .env` (add `FAL_KEY`), `npm install`, `npm start` → h
 | Trim | Uploads and links open a trimmer: looping preview, filmstrip with start/end handles (3–10s), overview bar for long videos, and the first and last frame. |
 | Template check | Usability score (0–100) with plain checks, who gets swapped (editable) and what's kept. **Use this template** or **Re-trim**. |
 | Who's going in | Faces in the room, Take a selfie, Add someone (a member or a pet), optional note. |
-| Frame 1 | The hybrid still (free). Room likes, Try again, Tweak, **Make video** (paid from the pool). |
+| Frame 1 | The hybrid still plus a middle and end still ("The video has to match these", free). Room likes, Try again, Tweak, **Make video** (paid from the pool). |
 | Result | Video plays; **Send to the chat** shares the .mp4 file (Web Share API), download fallback on desktop. |
 | Pool | Balance, +$5/$10/$20, who chipped in, activity, daily limit per person. |
 
@@ -71,12 +71,14 @@ Private, login-only and age-restricted videos aren't supported.
 2. **Persona:** from one photo, a vision check, then Nano Banana makes a clean front portrait
    (removes hats, glasses, background), then Qwen Image Edit *Multiple Angles* makes ¾, side and
    other-¾ views. About $0.15, paid once per photo: uploading the same photo again (any room) reuses the finished persona.
-3. **Hybrid still (~$0.15, you approve it):** Nano Banana Pro edits the template's first frame so the
+3. **Hybrid stills (~$0.45 for 3, you approve them):** Nano Banana Pro edits the template's first frame so the
    main character is already transformed: pet head and fur paws on the human body, or a friend's head,
    with outfit, wig and props kept. The pet photos are only used as a face/fur reference here.
    **Why:** when edit models get raw pet photos as the reference, they paste the whole animal (chest,
    legs and all) onto the person. The hybrid gives them a human-shaped target to copy.
    Templates without a brief are analyzed automatically first.
+   Then two more stills are made the same way from the frames at 50% and 90% of the clip, using frame 1 as the look to copy.
+   All three go to the video model, so the new face is pinned at the start, middle and end instead of drifting back.
 4. **Render, one video-to-video pass.** The model sees the whole clip plus the approved hybrid:
 
 | Engine | fal endpoint | References | Price |
@@ -89,8 +91,9 @@ Private, login-only and age-restricted videos aren't supported.
    fur, arms become furry front legs with paws, human body, clothes and props kept. **Humans** get a
    head/face swap with the body and outfit kept. "What to keep" is appended. The original audio is
    kept or muxed back in.
-5. **Swap check:** a vision call compares the approved still, the original frame and two frames of the result.
-   If the model returned the original person, the render fails and the pool is refunded (the file is kept for debugging).
+5. **Swap check:** a vision call compares the approved still and the original frame with 6 frames spread across the result.
+   If 2+ frames still show the original person, the render is retried once on the other model (Kling ↔ Seedance, `BLOOP_SWAP_RETRY=off`
+   turns that off). If that also fails, the render fails and the pool is refunded. Every attempt's file is kept for debugging.
    Kling only treats `image_urls` as a style hint, so a still alone can come back unchanged; that's why the persona goes in as an element.
 
 **Restarts:** a render that fal already accepted is picked back up by its `fal_request_id` after a redeploy (no second charge).

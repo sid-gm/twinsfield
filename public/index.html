@@ -60,6 +60,9 @@ textarea.field{height:auto;min-height:84px;padding:14px 16px;resize:vertical;fon
 .draft .x{background:none;border:0;color:var(--muted);font-size:20px;padding:6px 8px;flex:none;cursor:pointer}
 .draft .st{display:flex;gap:6px;align-items:center}
 .draft .st .spin{width:12px;height:12px;border-width:2px}
+.stills{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.stills figure{margin:0;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);text-align:center}
+.stills img,.stills .ph{width:100%;aspect-ratio:9/16;object-fit:cover;border-radius:10px;background:#22222a;display:grid;place-items:center}
 .strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
 .strip a{flex:none;width:112px;text-decoration:none;color:var(--text);display:flex;flex-direction:column;gap:6px;font-size:12px}
 .strip img{width:112px;height:150px;border-radius:14px;object-fit:cover;background:#22222a}
@@ -790,9 +793,14 @@ function viewFrame(id) {
   const limit = s.room.daily_limit; const left = limit ? Math.max(0, limit - s.me.renders_today) : null;
   $app.innerHTML = `
     ${header(h.template?.title || 'Frame 1', '#home', walletChip())}
-    ${h.status === 'done' ? `<img class="media" src="${esc(h.image_url)}" alt="Frame 1">`
+    ${h.image_url && h.status !== 'failed' ? `<img class="media" src="${esc(h.image_url)}" alt="Frame 1">`
       : h.status === 'failed' ? `<div class="ph-frame"><b style="color:var(--text)">That didn’t work</b><span class="small" style="padding:0 24px;text-align:center">${esc(h.error || '')}</span></div>`
       : `<div class="ph-frame"><span class="spin"></span><span>${h.status === 'analyzing' ? 'Reading the template…' : 'Making frame 1…'}</span><span class="small">${ago(h.created_at)}</span></div>`}
+    ${h.image_url && !['done', 'failed'].includes(h.status) ? '<div class="row small muted"><span class="spin"></span>Making the middle and end frames so the face holds up through the whole video…</div>' : ''}
+    ${h.image_url && h.stills?.length ? `<section class="col" style="gap:8px"><span class="label">The video has to match these</span><div class="stills">
+      ${[{ status: 'done', image_url: h.image_url, label: 'Start' }, ...h.stills.map((k, i) => ({ ...k, label: i === h.stills.length - 1 ? 'End' : 'Middle' }))].map((k) => `<figure>
+        ${k.status === 'done' && k.image_url ? `<img src="${esc(k.image_url)}" alt="">` : k.status === 'failed' ? `<div class="ph" title="${esc(k.error || '')}">✕</div>` : '<div class="ph"><span class="spin"></span></div>'}
+        <span>${k.label}${k.status === 'failed' ? ' · skipped' : ''}</span></figure>`).join('')}</div></section>` : ''}
     <div class="row">${avatar(member(h.created_by))}<span class="grow small"><b>${esc(memberName(h.created_by))}</b> <span class="muted">· ${esc(h.face?.label || '')}${h.notes ? ` · “${esc(h.notes)}”` : ''}</span></span>
       <button class="like${liked ? ' on' : ''}" id="like">${ICON.heart}${h.likes.length || ''}</button></div>
     ${h.likes.length ? `<div class="row small muted"><span class="avs">${h.likes.map((m) => avatar(member(m), 22)).join('')}</span>${h.likes.map(memberName).join(', ')}</div>` : ''}
@@ -833,6 +841,7 @@ function viewResult(id) {
       : r.status === 'failed' ? `<div class="ph-frame" style="aspect-ratio:auto;padding:28px 0"><b style="color:var(--text)">That one failed</b><span class="small" style="padding:0 24px;text-align:center">${esc(r.error || '')}</span>${r.refunded ? `<span class="plus small">${money(r.price_cents)} back in the pool</span>` : ''}</div>`
       : `<div class="ph-frame" style="background:center/cover no-repeat url('${esc(r.hybrid?.image_url || '')}')"><div class="card col" style="background:#0f0f12e6;align-items:center;gap:8px;min-width:200px"><span class="spin"></span><b>${renderStatus(r)}</b><span class="small muted">${ago(r.created_at)}${started}</span><div class="bar" style="width:100%"><i></i></div></div></div>`}
     <div class="row">${avatar(member(r.created_by))}<span class="grow small"><b>${esc(memberName(r.created_by))}</b> <span class="muted">· ${esc(r.face?.label || '')} · ${esc(ENGINE_NAME[r.engine] || '')} · ${r.price_cents ? money(r.price_cents) : ''}</span></span></div>
+    ${r.attempts?.length ? `<span class="small muted">${r.attempts.map((a) => `${esc(ENGINE_NAME[a.engine] || a.engine)} skipped the swap${a.reason ? ` (${esc(a.reason)})` : ''}`).join('. ')}${r.status === 'failed' ? '' : `. Retried with ${esc(ENGINE_NAME[r.engine] || '')}.`}</span>` : ''}
     ${doneV ? `<div class="col fab" style="gap:8px"><button class="btn" id="share">${ICON.share} Send to the chat</button><div class="split"><button class="btn ghost sm" id="remix">Remix</button><a class="btn ghost sm" href="#pick">Make another</a></div></div>`
       : r.status === 'failed' ? `<div class="col fab" style="gap:8px"><span class="label">Try another model</span>
           ${[...ENGINE_ORDER].sort((a, b) => (a === r.engine) - (b === r.engine)).map((e) => `<button class="btn${e === r.engine ? ' ghost' : ''}" data-engine="${e}">${e === r.engine ? `Retry ${ENGINE_NAME[e]}` : ENGINE_NAME[e]} · ${moneyShort(r.template?.prices?.[e] ?? 0)}</button>`).join('')}

@@ -12,7 +12,7 @@ import { analyzeTemplate, fallbackBrief, usability } from './lib/brief.js';
 import { findCharacters } from './lib/characters.js';
 import { buildPersona } from './lib/persona.js';
 import { downloadClip, hasYtdlp, parseTime } from './lib/fetchvideo.js';
-import { buildHybrid, HYBRID_PRICE } from './lib/hybrid.js';
+import { buildHybrid, HYBRID_PRICE, KEYFRAMES } from './lib/hybrid.js';
 import { startRender, resumeRender, estimateCost, settings, planFor, ENGINES, events } from './lib/pipeline.js';
 import {
   COLORS, FREE_TRIAL_CENTS, DEFAULT_DAILY_LIMIT, newId, newToken, slugFor, priceCents,
@@ -52,7 +52,7 @@ const publicTemplate = (t) => ({
   remix_of: t.parent_render_id || null, protect: !!t.protect, source_url: t.source_url || null, source_start_s: t.source_start_s ?? null, source_id: t.source_id || null, usability: usability(t),
   characters_status: t.characters_status || null, main_character: t.main_character ?? null,
   characters: (t.characters || []).map((c) => ({ index: c.index, label: c.label, box: c.box, mask_url: media(c.mask_path) })),
-  est_cost: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, estimateCost(t, e)])), hybrid_cost: HYBRID_PRICE,
+  est_cost: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, estimateCost(t, e)])), hybrid_cost: HYBRID_PRICE * (1 + KEYFRAMES.length),
   price_cents: priceCents(estimateCost(t, DEFAULT_ENGINE)),
 });
 const publicPersona = (p) => p && ({
@@ -63,7 +63,8 @@ const publicPersona = (p) => p && ({
 const publicHybrid = (h) => h && ({
   id: h.id, template_id: h.template_id, persona_id: h.persona_id, face_id: h.face_id || null, room_id: h.room_id || null,
   created_by: h.created_by || null, status: h.status, error: h.error || null,
-  image_url: media(h.image_path), character: h.character ?? null, target: h.brief?.main_subject || null, notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
+  image_url: media(h.image_path), character: h.character ?? null,
+  stills: (h.stills || []).map((k) => ({ at_s: k.at_s, status: k.status, error: k.error || null, image_url: media(k.image_path), frame_url: media(k.frame_path) })), target: h.brief?.main_subject || null, notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
 });
 const publicRender = (r) => ({
   id: r.id, group_id: r.group_id || null, template_id: r.template_id, persona_id: r.persona_id || null, hybrid_id: r.hybrid_id || null,
@@ -76,6 +77,8 @@ const publicRender = (r) => ({
   latency_s: r.latency_s ?? null, created_at: r.created_at,
   output_url: media(r.output_path), persona: r.persona_id ? publicPersona(db.get('personas', r.persona_id)) : null,
   hybrid: r.hybrid_id ? publicHybrid(db.get('hybrids', r.hybrid_id)) : null,
+  retried: !!r.retried, swap_check: r.swap_check ? { ok: r.swap_check.ok, frames: r.swap_check.frames || null, reason: r.swap_check.reason || null } : null,
+  attempts: (r.attempts || []).map((a) => ({ engine: a.engine, reason: a.swap_check?.reason || null, frames: a.swap_check?.frames || null, output_url: media(a.output_path) })),
   protect: r.protect ? { region: r.protect.region || null, error: r.protect.error || null, full_url: media(r.protect.full_path) } : null,
 });
 
@@ -281,7 +284,7 @@ function draftView(d, room) {
     : r.status === 'failed' ? { label: r.refunded ? 'Video failed · refunded' : 'Video failed', bad: true, error: r.error, href: `#result/${r.id}` }
     : { label: 'Video cooking', busy: true, href: `#result/${r.id}` };
   else if (h) stage = h.status === 'failed' ? { label: 'Frame 1 didn’t work', bad: true, error: h.error, href: `#frame/${h.id}` }
-    : h.status === 'done' ? { label: 'Frame 1 ready', href: `#frame/${h.id}` } : { label: 'Making frame 1', busy: true, href: `#frame/${h.id}` };
+    : h.status === 'done' ? { label: 'Frames ready', href: `#frame/${h.id}` } : { label: h.image_path ? 'Making the middle and end frames' : 'Making frame 1', busy: true, href: `#frame/${h.id}` };
   else if (t && t.status === 'live') stage = t.analyzing ? { label: 'Checking the template', busy: true, href: `#check/${t.id}` }
     : d.step === 'who' ? { label: face ? `Going in: ${face.label}` : 'Picking who goes in', href: `#who/${t.id}` } : { label: 'Template picked', href: `#check/${t.id}` };
   else if (src) stage = { label: 'Ready to trim', href: `#trim/${src.id}` };
@@ -722,7 +725,11 @@ app.get(['/', '/r/:slug'], (_req, res) => res.sendFile(path.join(ROOT, 'public',
 
 // Jobs interrupted by a restart can't resume; failed room renders get refunded.
 for (const p of db.list('personas')) if (!['done', 'failed'].includes(p.status)) db.update('personas', p.id, { status: 'failed', error: 'Server restarted mid-build' });
-for (const h of db.list('hybrids')) if (!['done', 'failed'].includes(h.status)) db.update('hybrids', h.id, { status: 'failed', error: 'Server restarted mid-generation' });
+for (const h of db.list('hybrids')) if (!['done', 'failed'].includes(h.status)) {
+  // Frame 1 finished but the later stills were cut off: keep it usable with what's there.
+  if (h.image_path) db.update('hybrids', h.id, { status: 'done', stills: (h.stills || []).map((k) => (k.status === 'making' ? { ...k, status: 'failed', error: 'Server restarted' } : k)) });
+  else db.update('hybrids', h.id, { status: 'failed', error: 'Server restarted mid-generation' });
+}
 for (const f of db.list('faces')) if (f.kind === 'self' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // selfies no longer wait on a phone check
 for (const f of db.list('faces')) if (f.kind === 'member' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // member faces no longer wait for consent
 for (const t of db.list('templates')) if (t.analyzing) db.update('templates', t.id, { analyzing: false });
