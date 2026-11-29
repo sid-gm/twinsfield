@@ -47,7 +47,7 @@ const publicTemplate = (t) => ({
   renders: t.renders || 0, created_at: t.created_at, room_id: t.room_id || null,
   clip_url: media(rel(t.files.clip)), thumb_url: media(rel(t.files.thumb)), frame_url: media(rel(t.files.frame)),
   brief: brief(t), analyzing: !!t.analyzing,
-  remix_of: t.parent_render_id || null, protect: !!t.protect, source_url: t.source_url || null, source_id: t.source_id || null, usability: usability(t),
+  remix_of: t.parent_render_id || null, protect: !!t.protect, source_url: t.source_url || null, source_start_s: t.source_start_s ?? null, source_id: t.source_id || null, usability: usability(t),
   est_cost: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, estimateCost(t, e)])), hybrid_cost: HYBRID_PRICE,
   price_cents: priceCents(estimateCost(t, DEFAULT_ENGINE)),
 });
