@@ -1,0 +1,4 @@
+# Shared templates imported on each deploy. One per line: url [start] [end] [title]
+# Times like 0:42, 42 or 1m5s. End must be 3–10s after start (default: 10s from start).
+# Lines already imported are skipped; failed ones are retried on the next deploy.
+https://www.instagram.com/reels/DZzsmD1sB72/

@@ -9,7 +9,7 @@ import { createStorage } from './lib/storage.js';
 import { prepareTemplate, makePreview, cutClip, frameAt, MIN_TEMPLATE_SECONDS, MAX_TEMPLATE_SECONDS } from './lib/media.js';
 import { analyzeTemplate, fallbackBrief, usability } from './lib/brief.js';
 import { buildPersona } from './lib/persona.js';
-import { downloadClip, hasYtdlp } from './lib/fetchvideo.js';
+import { downloadClip, hasYtdlp, parseTime } from './lib/fetchvideo.js';
 import { buildHybrid, HYBRID_PRICE } from './lib/hybrid.js';
 import { startRender, estimateCost, settings, planFor, ENGINES, events } from './lib/pipeline.js';
 import {
@@ -613,11 +613,35 @@ for (const r of db.list('renders')) if (!['done', 'failed', 'preview_ready'].inc
   events.emit('render:failed', r.id);
 }
 
+// Seed templates: seed/templates.txt lists links that become shared templates (one per line:
+// url [start] [end] [title]). Runs on Railway, or anywhere with SEED_TEMPLATES=1. Links already
+// imported (same URL + start) are skipped, so each deploy only adds new lines; failed ones are retried.
+const SEED_FILE = path.join(ROOT, 'seed', 'templates.txt');
+const SEED_TIME = /^(\d+(\.\d+)?s?|(\d+h)?(\d+m)?(\d+s)?|\d+(:\d+){1,2}(\.\d+)?)$/;
+async function importSeeds() {
+  if (!fs.existsSync(SEED_FILE)) return;
+  const lines = fs.readFileSync(SEED_FILE, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  for (const line of lines) {
+    const [url, ...rest] = line.split(/\s+/);
+    const start = rest[0] && SEED_TIME.test(rest[0]) ? rest.shift() : undefined;
+    const end = start && rest[0] && SEED_TIME.test(rest[0]) ? rest.shift() : undefined;
+    let href; try { href = new URL(url).href; } catch { console.log(`  seed: not a link, skipped: ${url}`); continue; }
+    const from = start ? parseTime(start) : 0;
+    const have = db.find('templates', (t) => t.status === 'live' && !t.room_id && t.source_url === href && Math.abs((t.source_start_s || 0) - from) < 0.5);
+    if (have) continue;
+    try {
+      const t = await templateFromLink({ url, start, end, title: rest.join(' ') || undefined });
+      console.log(`  seed: added "${t.title}" (${t.id}) from ${href}`);
+    } catch (e) { console.log(`  seed: failed ${href}: ${e.message}`); }
+  }
+}
+
 const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT, () => {
   const s = settings();
   console.log(`\n  bloop → http://localhost:${PORT}   (studio: /studio)`);
   console.log(`  mode: ${s.mock ? 'MOCK (no fal calls)' : s.has_key ? 'LIVE (fal)' : 'LIVE but FAL_KEY missing!'} · engine ${ENGINES[DEFAULT_ENGINE].name}`);
   console.log(`  data: ${db.kind === 'postgres' ? 'Postgres' : 'data/db.json'} · media: ${storage.enabled ? `R2 (${process.env.R2_BUCKET})` : 'local data/'}\n`);
+  if (process.env.RAILWAY_ENVIRONMENT || process.env.SEED_TEMPLATES === '1') importSeeds().catch((e) => console.error('seed:', e.message));
   if (storage.enabled) storage.backfill().then((n) => n && console.log(`  r2: copied ${n} existing files`)).catch((e) => console.error('r2 backfill:', e.message));
 });

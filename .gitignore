@@ -4,3 +4,7 @@ data/
 .DS_Store
 start.log
 _to_delete/
+
+# template import lists
+links*.txt
+*.results.csv
