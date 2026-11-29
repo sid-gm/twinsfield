@@ -70,7 +70,7 @@ Private, login-only and age-restricted videos aren't supported.
    The "what to keep" text is editable and saved per template.
 2. **Persona:** from one photo, a vision check, then Nano Banana makes a clean front portrait
    (removes hats, glasses, background), then Qwen Image Edit *Multiple Angles* makes ¾, side and
-   other-¾ views. About $0.15.
+   other-¾ views. About $0.15, paid once per photo: uploading the same photo again (any room) reuses the finished persona.
 3. **Hybrid still (~$0.15, you approve it):** Nano Banana Pro edits the template's first frame so the
    main character is already transformed: pet head and fur paws on the human body, or a friend's head,
    with outfit, wig and props kept. The pet photos are only used as a face/fur reference here.

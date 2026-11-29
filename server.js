@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './lib/db.js';
@@ -136,13 +137,18 @@ async function createTemplate(srcPath, { title, direction, target, room_id = nul
   }
 }
 
+// Personas are reused by photo content: the same photo (any room, any upload) never pays for a rebuild.
+const fileHash = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 function createPersona(file) {
+  const hash = fileHash(file.path);
+  const same = db.find('personas', (p) => p.hash === hash && p.status !== 'failed');
+  if (same) { fs.rmSync(file.path, { force: true }); return same; }
   const id = newId();
   const dir = path.join(DATA, 'personas', id);
   fs.mkdirSync(dir, { recursive: true });
   const original = path.join(dir, `original${(path.extname(file.originalname) || '.jpg').toLowerCase()}`);
   fs.renameSync(file.path, original);
-  db.insert('personas', { id, original_path: rel(original), status: 'queued', created_at: now() });
+  db.insert('personas', { id, original_path: rel(original), hash, status: 'queued', created_at: now() });
   buildPersona(db, id, DATA);
   return db.get('personas', id);
 }
@@ -642,6 +648,7 @@ for (const h of db.list('hybrids')) if (!['done', 'failed'].includes(h.status)) 
 for (const f of db.list('faces')) if (f.kind === 'self' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // selfies no longer wait on a phone check
 for (const f of db.list('faces')) if (f.kind === 'member' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // member faces no longer wait for consent
 for (const t of db.list('templates')) if (t.analyzing) db.update('templates', t.id, { analyzing: false });
+for (const p of db.list('personas')) if (!p.hash && p.original_path) { try { db.update('personas', p.id, { hash: fileHash(path.join(DATA, p.original_path)) }); } catch {} }
 for (const t of db.list('templates')) if (t.characters_status === 'finding') db.update('templates', t.id, { characters_status: null });
 for (const r of db.list('renders')) if (!['done', 'failed', 'preview_ready'].includes(r.status)) {
   db.update('renders', r.id, { status: 'failed', error: `Server restarted mid-render${r.fal_request_id ? ` (fal request ${r.fal_request_id} may still finish on fal)` : ''}` });
