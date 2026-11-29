@@ -18,7 +18,7 @@ import {
   COLORS, FREE_TRIAL_CENTS, DEFAULT_DAILY_LIMIT, newId, newToken, slugFor, priceCents,
   balanceCents, rendersToday, addLedger, faceUsable,
 } from './lib/rooms.js';
-import { phoneAuthEnabled, maskPhone, sendCode, checkCode } from './lib/auth.js';
+import { googleClientId, googleAuthEnabled, verifyGoogleCredential, phoneAuthEnabled, maskPhone, sendCode, checkCode } from './lib/auth.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(ROOT, 'data');
@@ -229,7 +229,7 @@ app.use(express.static(path.join(ROOT, 'public')));
 const bad = (res, code, error, extra = {}) => res.status(code).json({ error, ...extra });
 const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error(e); bad(res, 500, e.message); });
 
-app.get('/api/settings', (_req, res) => res.json({ ...settings(), app: 'bloop', default_engine: DEFAULT_ENGINE, links: hasYtdlp(), access_code: !!ACCESS_CODE, test_topups: TEST_TOPUPS, phone_auth: phoneAuthEnabled() }));
+app.get('/api/settings', (_req, res) => res.json({ ...settings(), app: 'bloop', default_engine: DEFAULT_ENGINE, links: hasYtdlp(), access_code: !!ACCESS_CODE, test_topups: TEST_TOPUPS, google_auth: googleAuthEnabled(), google_client_id: googleClientId(), phone_auth: phoneAuthEnabled() }));
 app.get('/api/engines', (_req, res) => res.json({ default: DEFAULT_ENGINE, engines: Object.fromEntries(Object.entries(ENGINES).map(([k, v]) => [k, v.name])) }));
 
 // Link → template: yt-dlp grabs ~11s starting at `start` (or the link's own ?t=), then the normal template prep runs.
@@ -330,18 +330,32 @@ function roomState(room, me) {
   };
 }
 
-// ----- phone auth (Twilio Verify) -----
+// ----- user auth (Google Sign-In + optional Twilio Verify) -----
 const authUser = (req) => {
   const tok = String(req.get('x-bloop-user') || '').trim();
   return tok ? db.find('users', (u) => u.token === tok) : null;
 };
-const publicUser = (u) => u && ({ id: u.id, phone_masked: maskPhone(u.phone), name: u.name || null, created_at: u.created_at });
+const publicUser = (u) => u && ({
+  id: u.id,
+  name: u.name || null,
+  email: u.email || null,
+  picture: u.picture || null,
+  phone_masked: u.phone ? maskPhone(u.phone) : null,
+  label: u.name || u.email || (u.phone ? maskPhone(u.phone) : 'Signed in'),
+  created_at: u.created_at,
+});
 function userRooms(u) {
   if (!u) return [];
   return db.where('members', (m) => m.user_id === u.id)
     .map((m) => {
       const r = db.get('rooms', m.room_id);
-      return r ? { slug: r.slug, name: r.name, member_id: m.id, member_name: m.name, member_token: m.token, balance_cents: balanceCents(db, r.id), created_at: m.created_at } : null;
+      if (!r) return null;
+      const members_count = db.where('members', (x) => x.room_id === r.id).length;
+      const renders_count = db.where('renders', (x) => x.room_id === r.id && x.status === 'done').length;
+      return {
+        slug: r.slug, name: r.name, member_id: m.id, member_name: m.name, member_token: m.token,
+        balance_cents: balanceCents(db, r.id), members_count, renders_count, created_at: m.created_at,
+      };
     })
     .filter(Boolean)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
@@ -354,6 +368,26 @@ function claimMemberTokens(u, tokens) {
     if (m && !m.user_id) db.update('members', m.id, { user_id: u.id });
   }
 }
+
+app.post('/api/auth/google', wrap(async (req, res) => {
+  if (!googleAuthEnabled()) return bad(res, 503, 'Google sign-in is not configured yet.');
+  try {
+    const g = await verifyGoogleCredential(req.body?.credential);
+    let user = db.find('users', (u) => u.google_sub === g.sub || (g.email && u.email === g.email));
+    if (!user) {
+      user = db.insert('users', { id: newId(), google_sub: g.sub, email: g.email, name: g.name, picture: g.picture, token: newToken(), created_at: now() });
+    } else {
+      user = db.update('users', user.id, {
+        google_sub: g.sub,
+        email: g.email || user.email || null,
+        name: user.name || g.name || null,
+        picture: g.picture || user.picture || null,
+      });
+    }
+    claimMemberTokens(user, req.body?.claim_tokens);
+    res.json({ user_token: user.token, user: publicUser(user), rooms: userRooms(user) });
+  } catch (e) { bad(res, 400, e.message); }
+}));
 
 app.post('/api/auth/start', wrap(async (req, res) => {
   if (!phoneAuthEnabled()) return bad(res, 503, 'Phone sign-in is not configured yet.');
