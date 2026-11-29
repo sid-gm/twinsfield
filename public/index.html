@@ -311,7 +311,7 @@ async function viewStart() {
     <div class="col">
       <input id="roomName" class="field" placeholder="Group chat name" maxlength="40" autocomplete="off">
       <input id="myName" class="field" placeholder="Your name" maxlength="30" autocomplete="given-name" value="${esc(store.get('bloop:name', R.user?.name || ''))}">
-      ${c.access_code ? `<input id="code" class="field" placeholder="Access code" maxlength="40" autocomplete="off" autocapitalize="off" value="${esc(store.get('bloop:code', ''))}">` : ''}
+      <input id="roomCode" class="field" placeholder="Create a room access code" maxlength="40" autocomplete="off" autocapitalize="off">
     </div>
     <button id="create" class="btn">Create room</button>
     ${!R.user && canAuth ? `<button id="findRooms" class="btn ghost sm">Sign in to find your saved rooms</button>` : ''}
@@ -332,10 +332,9 @@ async function viewStart() {
     store.set('bloop:name', me);
     busy(btn, true);
     try {
-      const code = $app.querySelector('#code')?.value.trim();
-      if (c.access_code && !code) { busy(btn, false); return toast('Add your access code', true); }
-      if (code) store.set('bloop:code', code);
-      const r = await api('POST', '/api/rooms', { name, creator_name: me, access_code: code });
+      const roomCode = $app.querySelector('#roomCode').value.trim();
+      if (!roomCode) { busy(btn, false); return toast('Create an access code for your room', true); }
+      const r = await api('POST', '/api/rooms', { name, creator_name: me, room_code: roomCode });
       saveToken(r.room.slug, r.token, r.room.name);
       history.pushState(null, '', `/r/${r.room.slug}`); R.slug = r.room.slug; R.state = r;
       inviteSheet(true);
@@ -345,30 +344,52 @@ async function viewStart() {
 }
 
 // ======================================================================
-// Join (from the invite link): name only
+// Join (from the invite link): sign in + room access code
 // ======================================================================
 async function viewJoin() {
   clearInterval(R.poll); R.state = null;
   $app.innerHTML = '<div class="ph-frame" style="aspect-ratio:auto;height:60dvh"><span class="spin"></span></div>';
+  const c = await cfg();
+  await syncMe();
+  if (tokenFor(R.slug)) return render();
   let p;
   try { p = await api('GET', `/api/rooms/${R.slug}/preview`); }
   catch { $app.innerHTML = `<div class="logo" style="margin-top:20px">bloop<b>.</b></div><h1>This room doesn’t exist</h1><a class="btn" href="/">Start a room</a>`; return; }
+  const canAuth = !!(c.google_auth || c.phone_auth);
+  const needSignIn = !!(p.requires_access_code && canAuth && !R.user);
   $app.innerHTML = `
-    <div class="logo" style="margin-top:20px">bloop<b>.</b></div>
+    <div class="row" style="margin-top:20px"><a class="logo grow" href="/" style="text-decoration:none;color:var(--text)">bloop<b>.</b></a>${R.user ? `<span class="chip" style="padding:6px 10px">${esc(R.user.label)}</span>` : ''}</div>
     <div class="col" style="gap:14px">
       <div class="avs">${p.members.slice(0, 6).map((m) => avatar(m, 44)).join('')}</div>
       <h1>${p.invited_by ? `${esc(p.invited_by)} invited you to ` : 'Join '}${esc(p.name)}</h1>
     </div>
     ${p.recent.length ? `<div class="strip">${p.recent.map((r) => `<a><img src="${esc(r.thumb_url)}" alt=""></a>`).join('')}</div>` : ''}
-    <input id="name" class="field" placeholder="Your name" maxlength="30" autocomplete="given-name" value="${esc(store.get('bloop:name', ''))}">
-    <button id="join" class="btn">Join ${esc(p.name)}</button>`;
+    ${needSignIn ? `
+      <p class="small muted" style="margin:0">Sign in first, then enter the room access code. Once unlocked, ${esc(p.name)} stays saved in your account.</p>
+      <button id="joinSignIn" class="btn">Sign in to continue</button>` : `
+      <div class="col">
+        <input id="name" class="field" placeholder="Your name" maxlength="30" autocomplete="given-name" value="${esc(store.get('bloop:name', R.user?.name || ''))}">
+        ${p.requires_access_code ? `<input id="joinCode" class="field" placeholder="Room access code" maxlength="40" autocomplete="off" autocapitalize="off">` : ''}
+      </div>
+      <button id="join" class="btn">Join ${esc(p.name)}</button>`}`;
+  if (needSignIn) {
+    $app.querySelector('#joinSignIn').onclick = () => authSheet({ onDone: () => viewJoin() });
+    return;
+  }
   const btn = $app.querySelector('#join');
   btn.onclick = async () => {
     const name = $app.querySelector('#name').value.trim();
+    const access_code = $app.querySelector('#joinCode')?.value.trim() || '';
     if (!name) return toast('Add your name', true);
+    if (p.requires_access_code && !access_code) return toast('Enter the room access code', true);
     store.set('bloop:name', name); busy(btn, true);
-    try { const r = await api('POST', `/api/rooms/${R.slug}/join`, { name }); saveToken(R.slug, r.token, r.room.name); R.state = r; render(); }
-    catch (e) { toast(e.message, true); busy(btn, false); }
+    try {
+      const r = await api('POST', `/api/rooms/${R.slug}/join`, { name, access_code });
+      saveToken(R.slug, r.token, r.room.name);
+      R.state = r;
+      if (userToken()) syncMe();
+      render();
+    } catch (e) { toast(e.message, true); busy(btn, false); }
   };
 }
 
@@ -982,16 +1003,20 @@ function openSheet(html, mount) {
 function closeSheet() { document.querySelector('.sheet-bg')?.remove(); refreshSheet = null; }
 
 function inviteSheet(fresh = false) {
-  const url = roomUrl(); const name = S()?.room.name || 'the room';
+  const url = roomUrl(); const room = S()?.room; const name = room?.name || 'the room';
+  const code = room?.access_code || null;
+  const shareText = code ? `Join ${name} on bloop (access code: ${code})` : `Join ${name} on bloop`;
+  const copyText = code ? `${url}\nAccess code: ${code}` : url;
   openSheet(`
     <h2 style="margin:0;font-size:24px">${fresh ? `${esc(name)} is ready` : `Invite to ${esc(name)}`}</h2>
     <div class="card link-box">${esc(url)}</div>
-    <div class="split"><button class="btn ghost sm" id="copy">Copy link</button><button class="btn sm" id="send">${ICON.share} Send</button></div>
+    ${code ? `<div class="card row" style="padding:10px 14px"><span class="small muted grow">Access code</span><b style="letter-spacing:.04em">${esc(code)}</b></div>` : ''}
+    <div class="split"><button class="btn ghost sm" id="copy">${code ? 'Copy invite' : 'Copy link'}</button><button class="btn sm" id="send">${ICON.share} Send</button></div>
     ${fresh ? '<button class="btn light" id="done">Open room</button>' : ''}`, (el) => {
-    el.querySelector('#copy').onclick = async () => { try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch { toast(url); } };
+    el.querySelector('#copy').onclick = async () => { try { await navigator.clipboard.writeText(copyText); toast(code ? 'Link & access code copied' : 'Link copied'); } catch { toast(copyText); } };
     el.querySelector('#send').onclick = async () => {
-      if (navigator.share) { try { await navigator.share({ title: `bloop · ${name}`, text: `Join ${name} on bloop`, url }); } catch {} }
-      else { try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch { toast(url); } }
+      if (navigator.share) { try { await navigator.share({ title: `bloop · ${name}`, text: shareText, url }); } catch {} }
+      else { try { await navigator.clipboard.writeText(copyText); toast(code ? 'Link & access code copied' : 'Link copied'); } catch { toast(copyText); } }
     };
     el.querySelector('#done')?.addEventListener('click', closeSheet);
   });

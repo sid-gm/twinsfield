@@ -317,7 +317,7 @@ function roomState(room, me) {
     prices: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, priceCents(estimateCost(t, e))])) } : null; };
   const face = (id) => { const f = db.get('faces', id); return f ? { id: f.id, label: f.label } : null; };
   return {
-    room: { id: room.id, name: room.name, slug: room.slug, created_at: room.created_at, daily_limit: room.daily_limit, balance_cents: balanceCents(db, room.id) },
+    room: { id: room.id, name: room.name, slug: room.slug, access_code: room.access_code || null, created_at: room.created_at, daily_limit: room.daily_limit, balance_cents: balanceCents(db, room.id) },
     me: { ...publicMember(me), renders_today: rendersToday(db, me.id) },
     members: members.map(publicMember),
     faces: faces.map(publicFace),
@@ -423,15 +423,16 @@ app.post('/api/me/claim', (req, res) => {
   res.json({ user: publicUser(user), rooms: userRooms(user) });
 });
 
-// Create a room: the creator becomes its first member.
+// Create a room: the creator sets an access code for the room and becomes its first member.
 app.post('/api/rooms', (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 40);
   const creator = String(req.body?.creator_name || '').trim().slice(0, 30) || 'Me';
+  const roomCode = String(req.body?.room_code ?? req.body?.access_code ?? '').trim().slice(0, 40);
   if (!name) return bad(res, 400, 'Name your room');
-  if (ACCESS_CODE && String(req.body?.access_code || '').trim().toLowerCase() !== ACCESS_CODE.toLowerCase()) return bad(res, 403, 'That access code didn’t work', { code: 'access_code' });
+  if (!roomCode) return bad(res, 400, 'Create an access code for your room', { code: 'access_code' });
   const user = authUser(req);
   if (user && !user.name && creator && creator !== 'Me') db.update('users', user.id, { name: creator });
-  const room = db.insert('rooms', { id: newId(), name, slug: slugFor(name, (s) => !!roomBySlug(s)), daily_limit: DEFAULT_DAILY_LIMIT, created_at: now() });
+  const room = db.insert('rooms', { id: newId(), name, slug: slugFor(name, (s) => !!roomBySlug(s)), access_code: roomCode, daily_limit: DEFAULT_DAILY_LIMIT, created_at: now() });
   const me = db.insert('members', { id: newId(), room_id: room.id, user_id: user?.id || null, name: creator, token: newToken(), color: COLORS[0], created_at: now() });
   db.update('rooms', room.id, { created_by: me.id });
   if (req.body?.free_trial !== false && FREE_TRIAL_CENTS > 0) addLedger(db, { room_id: room.id, member_id: null, amount_cents: FREE_TRIAL_CENTS, kind: 'trial', note: 'Free trial' });
@@ -447,6 +448,7 @@ app.get('/api/rooms/:slug/preview', (req, res) => {
   const creator = members.find((m) => m.id === room.created_by);
   res.json({
     name: room.name, slug: room.slug, invited_by: creator?.name || null,
+    requires_access_code: !!room.access_code,
     members: members.map((m) => ({ name: m.name, color: m.color })),
     recent: done.map((r) => ({ thumb_url: media(rel(db.get('templates', r.template_id)?.files.thumb || '')), output_url: media(r.output_path) })),
   });
@@ -459,6 +461,12 @@ app.post('/api/rooms/:slug/join', (req, res) => {
   if (user) {
     const existing = db.find('members', (m) => m.room_id === room.id && m.user_id === user.id);
     if (existing) return res.json({ token: existing.token, ...roomState(room, existing) });
+  }
+  const authActive = googleAuthEnabled() || phoneAuthEnabled();
+  if (room.access_code) {
+    if (authActive && !user) return bad(res, 401, 'Sign in first to unlock this room', { code: 'auth_required' });
+    const given = String(req.body?.access_code || '').trim().toLowerCase();
+    if (!given || given !== room.access_code.toLowerCase()) return bad(res, 403, 'That access code didn’t work', { code: 'access_code' });
   }
   const name = String(req.body?.name || user?.name || '').trim().slice(0, 30);
   if (!name) return bad(res, 400, 'Tell the room your name');
@@ -473,6 +481,7 @@ app.get('/api/rooms/:slug', inRoom(), (req, res) => res.json(roomState(req.room,
 app.patch('/api/rooms/:slug', inRoom(), (req, res) => {
   const patch = {};
   if (typeof req.body?.name === 'string' && req.body.name.trim()) patch.name = req.body.name.trim().slice(0, 40);
+  if (typeof req.body?.access_code === 'string') patch.access_code = req.body.access_code.trim().slice(0, 40) || null;
   if (Number.isInteger(req.body?.daily_limit) && req.body.daily_limit >= 0 && req.body.daily_limit <= 50) patch.daily_limit = req.body.daily_limit;
   db.update('rooms', req.room.id, patch);
   res.json(roomState(db.get('rooms', req.room.id), req.me));
