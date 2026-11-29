@@ -54,6 +54,12 @@ textarea.field{height:auto;min-height:84px;padding:14px 16px;resize:vertical;fon
 .cooking img{width:56px;height:72px;border-radius:12px;object-fit:cover;flex:none;background:#22222a}
 .bar{height:6px;border-radius:3px;background:#2a2a33;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent);border-radius:3px;animation:slide 1.6s ease-in-out infinite;width:40%}
 @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}
+.drafts{display:flex;flex-direction:column;gap:8px}
+.draft{display:flex;gap:12px;align-items:center;padding:10px;border-radius:16px;background:var(--panel);color:var(--text);text-decoration:none;border:0;text-align:left;font:inherit;width:100%;cursor:pointer}
+.draft img,.draft .ph{width:48px;height:62px;border-radius:10px;object-fit:cover;flex:none;background:#22222a;display:grid;place-items:center}
+.draft .x{background:none;border:0;color:var(--muted);font-size:20px;padding:6px 8px;flex:none;cursor:pointer}
+.draft .st{display:flex;gap:6px;align-items:center}
+.draft .st .spin{width:12px;height:12px;border-width:2px}
 .strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
 .strip a{flex:none;width:112px;text-decoration:none;color:var(--text);display:flex;flex-direction:column;gap:6px;font-size:12px}
 .strip img{width:112px;height:150px;border-radius:14px;object-fit:cover;background:#22222a}
@@ -127,6 +133,16 @@ const store = {
 };
 const mem = {}; // fallback when storage is blocked
 const tokenFor = (slug) => store.get(`bloop:tok:${slug}`) || mem[slug] || null;
+// The edit in progress (server-side draft id), so leaving a page and coming back resumes it.
+const curDraft = () => store.get(`bloop:draft:${R.slug}`) || mem[`d:${R.slug}`] || null;
+const setDraft = (id) => { mem[`d:${R.slug}`] = id || null; if (id) store.set(`bloop:draft:${R.slug}`, id); else store.del(`bloop:draft:${R.slug}`); };
+const myDraft = (id = curDraft()) => (id && R.state?.my_drafts?.find((d) => d.id === id)) || null;
+const draftFor = (hybridId) => R.state?.my_drafts?.find((d) => d.hybrid_id === hybridId) || null;
+let draftQ = Promise.resolve();
+const saveDraft = (patch) => (draftQ = draftQ.then(async () => {
+  const r = await api('PUT', `/api/rooms/${R.slug}/drafts`, { id: curDraft() || undefined, ...patch });
+  setDraft(r.id); return r;
+}).catch(() => null)); // drafts are best-effort; never block the flow
 const saveToken = (slug, token, name) => {
   mem[slug] = token; store.set(`bloop:tok:${slug}`, token);
   const rooms = store.get('bloop:rooms', []).filter((r) => r.slug !== slug);
@@ -301,7 +317,7 @@ async function viewJoin() {
 // ======================================================================
 // Room home
 // ======================================================================
-const STEP = { queued: 'In line', uploading: 'Uploading', generating: 'Cooking', compositing: 'Finishing', finishing: 'Finishing', analyzing: 'Reading the template' };
+const STEP = { queued: 'In line', uploading: 'Uploading', generating: 'Cooking', compositing: 'Finishing', finishing: 'Finishing', protecting: 'Finishing', checking: 'Checking the swap', analyzing: 'Reading the template' };
 function renderStatus(r) {
   if (r.queue_position != null && r.queue_position > 0 && !r.started_at) return `#${r.queue_position} in line`;
   return STEP[r.status] || 'Cooking';
@@ -312,7 +328,9 @@ function viewHome() {
   const cooking = s.renders.filter((r) => !['done', 'failed', 'preview_ready'].includes(r.status));
   const done = s.renders.filter((r) => r.status === 'done' && r.output_url);
   const used = new Set(s.renders.map((r) => r.hybrid_id));
-  const drafts = s.drafts.filter((h) => !used.has(h.id) && h.status !== 'failed');
+  const mine = new Set(s.my_drafts.map((d) => d.hybrid_id).filter(Boolean));
+  const drafts = s.drafts.filter((h) => !used.has(h.id) && h.status !== 'failed' && h.created_by !== me.id && !mine.has(h.id));
+  const myDrafts = s.my_drafts.filter((d) => !(d.render_id && d.busy)); // cooking videos already show below
   const asks = s.faces.filter((f) => f.kind === 'member' && f.status === 'pending' && f.subject_member_id === me.id);
   $app.innerHTML = `
     <header class="row">
@@ -326,14 +344,22 @@ function viewHome() {
           <div class="col" style="gap:2px"><b style="font-size:15px">${esc(memberName(f.added_by))} added a photo of you</b><span class="small muted">Can ${esc(s.room.name)} use your face?</span></div></div>
         <div class="split"><button class="btn ghost sm" data-decide="${f.id}" data-yes="0">Not me / no</button><button class="btn light sm" data-decide="${f.id}" data-yes="1">Yes, in ${esc(s.room.name)}</button></div>
       </section>`).join('')}
-    <a class="btn" href="#pick">Make a meme</a>
+    <a class="btn" href="#pick" id="new">Make a meme</a>
+    ${myDrafts.length ? `<section class="col"><span class="label">Your drafts</span><div class="drafts">${myDrafts.map((d) => `
+      <div class="draft" role="button" tabindex="0" data-draft="${d.id}">
+        ${d.thumb_url ? `<img src="${esc(d.thumb_url)}" alt="" loading="lazy">` : `<div class="ph">${d.busy ? '<span class="spin"></span>' : '🎬'}</div>`}
+        <span class="grow col" style="gap:3px;min-width:0"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.title)}</b>
+          <span class="small st" style="color:${d.bad ? 'var(--bad)' : 'var(--muted)'}">${d.busy ? '<span class="spin"></span>' : ''}${esc(d.label)} · ${ago(d.updated_at)}</span>
+          ${d.bad && d.error ? `<span class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.error)}</span>` : ''}</span>
+        <button class="x" data-drop="${d.id}" aria-label="Remove draft">×</button>
+      </div>`).join('')}</div></section>` : ''}
     ${cooking.map((r) => `
       <a class="card col" href="#result/${r.id}" style="text-decoration:none;color:var(--text);gap:10px">
         <div class="cooking"><img src="${esc(r.hybrid?.image_url || r.template?.thumb_url || '')}" alt="">
           <div class="grow col" style="gap:4px"><b>${esc(r.template?.title || 'Meme')}</b><span class="small muted">${esc(memberName(r.created_by))} · ${renderStatus(r)} · ${ago(r.created_at)}</span></div></div>
         <div class="bar"><i></i></div>
       </a>`).join('')}
-    ${drafts.length ? `<section class="col"><span class="label">Frame 1</span><div class="strip">${drafts.map((h) => `
+    ${drafts.length ? `<section class="col"><span class="label">Frame 1 from the room</span><div class="strip">${drafts.map((h) => `
       <a href="#frame/${h.id}">${h.status === 'done' ? `<img src="${esc(h.image_url)}" alt="">` : `<div class="ph-frame" style="width:112px;height:150px;aspect-ratio:auto"><span class="spin"></span></div>`}
         <span class="row" style="gap:6px"><b class="grow" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.face?.label || '')}</b>${h.likes.length ? `<span class="plus">♥ ${h.likes.length}</span>` : ''}</span></a>`).join('')}</div></section>` : ''}
     <section class="col" style="gap:22px">
@@ -345,6 +371,13 @@ function viewHome() {
         </article>`).join('') : `<div class="empty">No memes yet</div>`}
     </section>`;
   $app.querySelector('#people').onclick = () => inviteSheet();
+  $app.querySelector('#new').onclick = () => setDraft(null);
+  $app.querySelectorAll('[data-draft]').forEach((el) => el.onclick = (e) => {
+    const d = s.my_drafts.find((x) => x.id === el.dataset.draft); if (!d) return;
+    const drop = e.target.closest('[data-drop]');
+    if (drop) return act(drop, async () => { R.state = await api('DELETE', `/api/rooms/${R.slug}/drafts/${d.id}`); if (curDraft() === d.id) setDraft(null); render(true); });
+    resumeDraft(d);
+  });
   $app.querySelectorAll('[data-decide]').forEach((b) => b.onclick = () => act(b, async () => {
     R.state = await api('POST', `/api/rooms/${R.slug}/faces/${b.dataset.decide}/decide`, { approve: b.dataset.yes === '1' });
     toast(b.dataset.yes === '1' ? 'Approved' : 'Declined'); render(true);
@@ -353,11 +386,20 @@ function viewHome() {
   $app.querySelectorAll('[data-remix]').forEach((b) => b.onclick = () => remixSheet(b.dataset.remix));
 }
 
+function resumeDraft(d) {
+  setDraft(d.id);
+  if (d.template_id && d.character != null) (R.cast ||= {})[d.template_id] = d.character;
+  if (d.href) return go(d.href.slice(1));
+  if (d.link?.status === 'failed') return linkSheet(d.link.url, d.link.start, d.link.end);
+  toast(d.label);
+}
+
 // ======================================================================
 // Pick a template
 // ======================================================================
 async function viewPick() {
   R.view = 'pick';
+  { const d = myDraft(); if (!d || d.hybrid_id || d.render_id) setDraft(null); }
   $app.innerHTML = `
     ${header('Pick a template')}
     <label class="row field" style="gap:10px">${ICON.search}<input id="q" class="grow" style="background:none;border:0;outline:none;height:100%;font-size:16px" placeholder="Search or paste a link" autocomplete="off" enterkeyhint="search"></label>
@@ -389,21 +431,21 @@ async function viewPick() {
     const fd = new FormData(); fd.append('video', f); fd.append('title', f.name.replace(/\.[^.]+$/, '').slice(0, 60));
     toast('Uploading…');
     const up = $app.querySelector('#up'); busy(up, true);
-    try { const src = await api('POST', `/api/rooms/${R.slug}/sources`, fd); go(`trim/${src.id}`); }
+    try { const src = await api('POST', `/api/rooms/${R.slug}/sources`, fd); setDraft(src.draft_id); go(`trim/${src.id}`); }
     catch (e) { toast(e.message, true); busy(up, false); }
   };
   search();
 }
 
 // Link → trimmer (TikTok, YouTube, Instagram, X, Reddit…). The server grabs 2 minutes from the start time.
-function linkSheet(prefill) {
+function linkSheet(prefill, start = '', end = '') {
   openSheet(`
     <h2 style="margin:0;font-size:22px">Paste a link</h2>
     <div class="row" style="gap:8px"><input id="u" class="field grow" type="url" inputmode="url" placeholder="https://…" value="${esc(prefill)}" autocomplete="off">
       ${navigator.clipboard?.readText ? '<button class="btn ghost sm" id="paste" style="width:auto;padding:0 14px">Paste</button>' : ''}</div>
     <div class="row" style="gap:12px">
-      <div class="col grow" style="gap:8px"><label class="small muted" for="st">Start at</label><input id="st" class="field" inputmode="numeric" placeholder="0:00" maxlength="8"></div>
-      <div class="col grow" style="gap:8px"><label class="small muted" for="en">End at <span style="opacity:.7">(optional)</span></label><input id="en" class="field" inputmode="numeric" placeholder="start + 2:00" maxlength="8"></div></div>
+      <div class="col grow" style="gap:8px"><label class="small muted" for="st">Start at</label><input id="st" class="field" inputmode="numeric" placeholder="0:00" maxlength="8" value="${esc(start || '')}"></div>
+      <div class="col grow" style="gap:8px"><label class="small muted" for="en">End at <span style="opacity:.7">(optional)</span></label><input id="en" class="field" inputmode="numeric" placeholder="start + 2:00" maxlength="8" value="${esc(end || '')}"></div></div>
     <button class="btn" id="ok">Get the video</button>`, (el) => {
     const u = el.querySelector('#u'); const st = el.querySelector('#st'); const en = el.querySelector('#en'); const ok = el.querySelector('#ok');
     if (!prefill) u.focus();
@@ -412,8 +454,8 @@ function linkSheet(prefill) {
       let url = u.value.trim(); if (!url) throw new Error('Paste a link');
       if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
       const src = await api('POST', `/api/rooms/${R.slug}/sources/link`, { url, start: st.value.trim() || undefined, end: en.value.trim() || undefined });
-      closeSheet(); go(`trim/${src.id}`);
-    }, 'Grabbing the clip…');
+      setDraft(src.draft_id); closeSheet(); go(`trim/${src.id}`);
+    }, 'Grabbing the clip… (you can leave, it’ll be in your drafts)');
   });
 }
 
@@ -551,7 +593,7 @@ async function viewTrim(srcId, fromPoll, replaces) {
   const ok = $app.querySelector('#ok');
   ok.onclick = () => act(ok, async () => {
     v.pause();
-    const t = await api('POST', `/api/rooms/${R.slug}/sources/${src.id}/template`, { start: +sel.start.toFixed(2), end: +sel.end.toFixed(2), replaces: replaces || undefined });
+    const t = await api('POST', `/api/rooms/${R.slug}/sources/${src.id}/template`, { start: +sel.start.toFixed(2), end: +sel.end.toFixed(2), replaces: replaces || undefined, draft_id: curDraft() || undefined });
     (R.templates ||= {})[t.id] = t; go(`check/${t.id}`);
   }, 'Making it…');
 }
@@ -576,7 +618,7 @@ async function viewCheck(id) {
     <div class="col fab" style="gap:8px"><button class="btn" id="use">Use this template</button>
       ${t.source_id && t.made_here ? `<a class="btn ghost sm" href="#trim/${t.source_id}/${t.id}">Re-trim</a>` : ''}</div>`;
   paintCheck(t);
-  $app.querySelector('#use').onclick = () => go(`who/${t.id}`);
+  $app.querySelector('#use').onclick = () => { saveDraft({ template_id: t.id, character: castChoice(t), step: 'who' }); go(`who/${t.id}`); };
 }
 async function refreshCheck() {
   const id = location.hash.split('/')[1];
@@ -608,6 +650,7 @@ function paintCast(t) {
     <div class="cast-list">${cs.map((c) => `<button class="${c.index === sel ? 'on' : ''}" data-i="${c.index}">${c.index + 1} · ${esc(c.label)}</button>`).join('')}</div>`;
   el.querySelectorAll('[data-i]').forEach((b) => b.addEventListener('click', () => {
     (R.cast ||= {})[t.id] = Number(b.dataset.i); paintCheck(t);
+    saveDraft({ template_id: t.id, character: Number(b.dataset.i), step: 'check' });
   }));
 }
 function paintCheck(t) {
@@ -648,23 +691,28 @@ async function viewWho(tplId) {
   R.view = 'who'; userPicked = false;
   const t = await getTemplate(tplId).catch(() => null);
   if (!t) { toast('Template not found', true); return go('pick'); }
+  const dr = myDraft(); const resumed = dr && dr.template_id === t.id ? dr : null;
+  if (resumed?.character != null) (R.cast ||= {})[t.id] = resumed.character;
+  if (resumed?.face_id) { picked = resumed.face_id; userPicked = true; }
   $app.innerHTML = `
     ${header('Who’s going in?', `#check/${t.id}`)}
     <a class="row card" href="#check/${t.id}" style="padding:10px;text-decoration:none;color:var(--text)"><img src="${esc(t.thumb_url)}" alt="" style="width:56px;height:72px;border-radius:10px;object-fit:cover"><span class="grow col" style="gap:2px"><b>${esc(t.title)}</b>${castChoice(t) != null && t.characters?.length > 1 ? `<span class="small muted">Swapping ${esc(t.characters.find((c) => c.index === castChoice(t))?.label || '')}</span>` : ''}</span>${t.usability?.status === 'done' ? `<span class="chip" style="color:${scoreTone(t.usability.score)}">${t.usability.score} · ${esc(t.usability.label)}</span>` : ''}</a>
     <div class="faces" id="faces"></div>
     <div class="split"><button class="btn ghost sm" id="selfie">Take a selfie</button><button class="btn ghost sm" id="addSomeone">Add someone</button></div>
-    <textarea id="note" class="field" placeholder="Note (optional)" maxlength="300"></textarea>
+    <textarea id="note" class="field" placeholder="Note (optional)" maxlength="300">${esc(resumed?.notes || '')}</textarea>
     <button class="btn fab" id="go" disabled>Make frame 1</button>
     <input id="selfieFile" type="file" accept="image/*" capture="user" hidden>`;
   paintFaces();
+  let noteT; $app.querySelector('#note').oninput = (e) => { clearTimeout(noteT); noteT = setTimeout(() => saveDraft({ template_id: t.id, notes: e.target.value, step: 'who' }), 600); };
   const file = $app.querySelector('#selfieFile');
   $app.querySelector('#selfie').onclick = () => file.click();
   file.onchange = () => file.files[0] && uploadFace(file.files[0], { kind: 'self' }, $app.querySelector('#selfie'));
   $app.querySelector('#addSomeone').onclick = () => addSomeoneSheet();
   const btn = $app.querySelector('#go');
   btn.onclick = () => act(btn, async () => {
-    const h = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: t.id, face_id: picked, character: castChoice(t) ?? undefined, notes: $app.querySelector('#note').value });
-    await load(); go(`frame/${h.id}`);
+    await draftQ;
+    const h = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: t.id, face_id: picked, character: castChoice(t) ?? undefined, notes: $app.querySelector('#note').value, draft_id: curDraft() || undefined });
+    setDraft(h.draft_id); await load(); go(`frame/${h.id}`);
   });
 }
 function faceState(f) {
@@ -688,6 +736,7 @@ function paintFaces() {
     const f = faces.find((x) => x.id === b.dataset.f); const st = faceState(f);
     if (st) { toast(st); return; }
     picked = picked === f.id ? null : f.id; userPicked = true; paintFaces();
+    const tid = location.hash.split('/')[1]; if (tid) saveDraft({ template_id: tid, face_id: picked, step: 'who' });
   });
   const go1 = $app.querySelector('#go');
   if (go1 && !go1.querySelector('.spin')) {
@@ -753,8 +802,8 @@ function viewFrame(id) {
          <span class="small muted" style="text-align:center">${left === 0 ? 'Daily limit reached' : `From ${esc(s.room.name)}’s pool${left != null ? ` · ${left} left today` : ''}`}</span></div>`}`;
   $app.querySelector('#like').onclick = (e) => act(e.currentTarget, async () => { R.state = await api('POST', `/api/rooms/${R.slug}/hybrids/${h.id}/like`); render(true); });
   const redo = (btn, notes) => act(btn, async () => {
-    const n = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: h.template_id, face_id: h.face_id, character: h.character ?? undefined, notes });
-    await load(); closeSheet(); go(`frame/${n.id}`);
+    const n = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: h.template_id, face_id: h.face_id, character: h.character ?? undefined, notes, draft_id: draftFor(h.id)?.id });
+    setDraft(n.draft_id); await load(); closeSheet(); go(`frame/${n.id}`);
   });
   $app.querySelector('#again').onclick = (e) => redo(e.currentTarget, h.notes || '');
   $app.querySelector('#tweak').onclick = () => openSheet(`
@@ -762,8 +811,8 @@ function viewFrame(id) {
     <textarea id="n" class="field" maxlength="300" placeholder="e.g. bigger ears, keep the sunglasses">${esc(h.notes || '')}</textarea>
     <button class="btn" id="ok">Make frame 1</button>`, (el) => { el.querySelector('#n').focus(); el.querySelector('#ok').onclick = (e) => redo(e.currentTarget, el.querySelector('#n').value); });
   $app.querySelector('#make')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
-    const rr = await api('POST', `/api/rooms/${R.slug}/renders`, { hybrid_id: h.id });
-    await load(); go(`result/${rr.id}`);
+    const rr = await api('POST', `/api/rooms/${R.slug}/renders`, { hybrid_id: h.id, draft_id: draftFor(h.id)?.id });
+    setDraft(rr.draft_id); await load(); go(`result/${rr.id}`);
   }));
 }
 
@@ -817,7 +866,7 @@ function remixSheet(renderId) {
     el.querySelector('#ok').onclick = (e) => act(e.currentTarget, async () => {
       if (!t.value.trim()) throw new Error('Say who gets swapped');
       const tpl = await api('POST', `/api/rooms/${R.slug}/renders/${renderId}/remix`, { target: t.value.trim() });
-      (R.templates ||= {})[tpl.id] = tpl; closeSheet(); go(`check/${tpl.id}`);
+      (R.templates ||= {})[tpl.id] = tpl; setDraft(tpl.draft_id); closeSheet(); go(`check/${tpl.id}`);
     });
   });
 }

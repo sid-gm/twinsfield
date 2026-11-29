@@ -24,7 +24,7 @@ Manual: `cp .env.example .env` (add `FAL_KEY`), `npm install`, `npm start` → h
 |---|---|
 | Start a room | Group chat name + your name. You get the invite link (`/r/<slug>`) to drop in the chat. |
 | Join | Name only, no sign-up. A member token is saved in the browser. |
-| Room home | Pool balance chip, **Make a meme**, now-cooking cards, frame 1 drafts with likes, feed with Remix / Share. |
+| Room home | Pool balance chip, **Make a meme**, **Your drafts** (every edit you have going: link downloading, ready to trim, template picked, who's going in, frame 1, video failed; tap to resume, × to hide), now-cooking cards, the room's frame 1 drafts with likes, feed with Remix / Share. |
 | Pick template | Search the shared + room library (each tile shows its usability score), upload a video, or **paste a link** (TikTok, YouTube, Instagram, X, Reddit, direct .mp4) with an optional start time. |
 | Trim | Uploads and links open a trimmer: looping preview, filmstrip with start/end handles (3–10s), overview bar for long videos, and the first and last frame. |
 | Template check | Usability score (0–100) with plain checks, who gets swapped (editable) and what's kept. **Use this template** or **Re-trim**. |
@@ -81,14 +81,20 @@ Private, login-only and age-restricted videos aren't supported.
 
 | Engine | fal endpoint | References | Price |
 |---|---|---|---|
-| **Kling O3 edit** (default) | `fal-ai/kling-video/o3/pro/video-to-video/edit` | hybrid as `@Image1` | $0.168/s |
-| **Seedance 2.5** | `bytedance/seedance-2.5/reference-to-video` | hybrid `[Image1]`, clean face `[Image2]`, clip `[Video1]` | ~$0.13/s at 480p, billed on input+output seconds |
+| **Kling O3 edit** (default) | `fal-ai/kling-video/o3/pro/video-to-video/edit` | clip `@Video1`, persona as character `@Element1` (clean portrait + angles), hybrid `@Image1` | $0.168/s |
+| **Seedance 2.5** | `bytedance/seedance-2.5/reference-to-video` (`task: editing`) | hybrid `@Image1`, clean face `@Image2`, clip `@Video1` | ~$0.13/s at 480p, billed on input+output seconds |
 | **Compare** | both, side by side | | sum |
 
    The prompt adapts to the photo. **Animals** get a photoreal human–animal hybrid: animal head and
    fur, arms become furry front legs with paws, human body, clothes and props kept. **Humans** get a
    head/face swap with the body and outfit kept. "What to keep" is appended. The original audio is
    kept or muxed back in.
+5. **Swap check:** a vision call compares the approved still, the original frame and two frames of the result.
+   If the model returned the original person, the render fails and the pool is refunded (the file is kept for debugging).
+   Kling only treats `image_urls` as a style hint, so a still alone can come back unchanged; that's why the persona goes in as an element.
+
+**Restarts:** a render that fal already accepted is picked back up by its `fal_request_id` after a redeploy (no second charge).
+Renders that never reached fal are failed and refunded.
 
 ## Remix (chained edits)
 
@@ -106,7 +112,7 @@ prompt) and the viral "Cat Human" template (Seedance 2.5 + one pet photo).
 ## Data
 
 `data/db.json` holds the engine tables `templates`, `personas`, `hybrids`, `renders` and the room tables
-`rooms`, `members`, `faces` (consent status), `likes` and `ledger` (every top-up, render debit, refund).
+`rooms`, `members`, `faces`, `likes`, `ledger` (every top-up, render debit, refund) and `drafts` (one per edit in progress, per member, pointing at its source / template / hybrid / render).
 The shapes match a future Postgres schema one-to-one. Media is stored under `data/`.
 
 ## Removed in this version
@@ -144,5 +150,5 @@ The repo deploys as one Docker container (Node 22 + ffmpeg + yt-dlp). See `Docke
 Add credit to a room: `curl -u :$ADMIN_PASSWORD -XPOST https://<domain>/api/admin/rooms/<slug>/credit -H 'content-type: application/json' -d '{"amount_cents":1000}'`.
 List rooms: `curl -u :$ADMIN_PASSWORD https://<domain>/api/admin/rooms`.
 
-Keep it at **one replica**: the database cache and in-flight renders live in one process. A redeploy fails renders that are running
-(they're refunded to the pool automatically). YouTube often blocks downloads from cloud servers; TikTok/Instagram/X/Reddit links usually work.
+Keep it at **one replica**: the database cache and in-flight renders live in one process. A redeploy resumes renders fal already has
+(others are refunded to the pool automatically). YouTube often blocks downloads from cloud servers; TikTok/Instagram/X/Reddit links usually work.

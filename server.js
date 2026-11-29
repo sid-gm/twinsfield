@@ -13,7 +13,7 @@ import { findCharacters } from './lib/characters.js';
 import { buildPersona } from './lib/persona.js';
 import { downloadClip, hasYtdlp, parseTime } from './lib/fetchvideo.js';
 import { buildHybrid, HYBRID_PRICE } from './lib/hybrid.js';
-import { startRender, estimateCost, settings, planFor, ENGINES, events } from './lib/pipeline.js';
+import { startRender, resumeRender, estimateCost, settings, planFor, ENGINES, events } from './lib/pipeline.js';
 import {
   COLORS, FREE_TRIAL_CENTS, DEFAULT_DAILY_LIMIT, newId, newToken, slugFor, priceCents,
   balanceCents, rendersToday, addLedger, faceUsable,
@@ -261,12 +261,53 @@ const publicFace = (f) => ({
   created_at: f.created_at, persona: publicPersona(db.get('personas', f.persona_id)),
 });
 
+// ----- drafts: every edit a member has going (trim → template → who → frame 1 → video), so they can leave and come back -----
+function saveDraft(room, me, id, patch) {
+  let d = id ? db.get('drafts', id) : null;
+  if (!d || d.room_id !== room.id || d.member_id !== me.id) d = db.insert('drafts', { id: newId(), room_id: room.id, member_id: me.id, created_at: now() });
+  db.update('drafts', d.id, { ...patch, dismissed: false, updated_at: now() });
+  return db.get('drafts', d.id);
+}
+const draftForHybrid = (room, me, hybridId) => db.find('drafts', (d) => d.room_id === room.id && d.member_id === me.id && d.hybrid_id === hybridId);
+// What a draft is waiting on, where to resume it, and a picture for it. null = nothing to show (finished or empty).
+function draftView(d, room) {
+  const r = d.render_id ? db.get('renders', d.render_id) : null;
+  const h = d.hybrid_id ? db.get('hybrids', d.hybrid_id) : null;
+  const t = db.get('templates', d.template_id || h?.template_id || r?.template_id);
+  const src = d.source_id ? db.get('sources', d.source_id) : null;
+  const face = d.face_id ? db.get('faces', d.face_id) : null;
+  let stage;
+  if (r) stage = r.status === 'done' ? null
+    : r.status === 'failed' ? { label: r.refunded ? 'Video failed · refunded' : 'Video failed', bad: true, error: r.error, href: `#result/${r.id}` }
+    : { label: 'Video cooking', busy: true, href: `#result/${r.id}` };
+  else if (h) stage = h.status === 'failed' ? { label: 'Frame 1 didn’t work', bad: true, error: h.error, href: `#frame/${h.id}` }
+    : h.status === 'done' ? { label: 'Frame 1 ready', href: `#frame/${h.id}` } : { label: 'Making frame 1', busy: true, href: `#frame/${h.id}` };
+  else if (t && t.status === 'live') stage = t.analyzing ? { label: 'Checking the template', busy: true, href: `#check/${t.id}` }
+    : d.step === 'who' ? { label: face ? `Going in: ${face.label}` : 'Picking who goes in', href: `#who/${t.id}` } : { label: 'Template picked', href: `#check/${t.id}` };
+  else if (src) stage = { label: 'Ready to trim', href: `#trim/${src.id}` };
+  else if (d.link?.status === 'downloading') stage = { label: 'Getting the video', busy: true, href: null };
+  else if (d.link?.status === 'failed') stage = { label: 'Link didn’t work', bad: true, error: d.link.error, href: null };
+  if (!stage) return null;
+  const thumb = media(h?.image_path) || (t ? media(rel(t.files.thumb)) : null) || (src ? `/api/rooms/${room.slug}/sources/${src.id}/frame?t=${(src.start_hint_s || 0).toFixed(1)}` : null);
+  return {
+    id: d.id, ...stage, thumb_url: thumb, title: t?.title || src?.title || d.link?.url || 'Draft',
+    template_id: t?.id || null, source_id: src?.id || null, hybrid_id: h?.id || null, render_id: r?.id || null,
+    character: d.character ?? h?.character ?? null, face_id: d.face_id || h?.face_id || null, face_label: face?.label || null, notes: d.notes ?? h?.notes ?? null,
+    link: d.link || null, step: d.step || null, updated_at: d.updated_at || d.created_at,
+  };
+}
+
 function roomState(room, me) {
   const members = db.where('members', (m) => m.room_id === room.id);
   const faces = db.where('faces', (f) => f.room_id === room.id && f.status !== 'declined');
   const likes = db.where('likes', (l) => l.room_id === room.id);
-  const hybrids = db.where('hybrids', (h) => h.room_id === room.id).slice(-12).reverse();
-  const renders = db.where('renders', (r) => r.room_id === room.id).slice(-30).reverse();
+  const myDrafts = db.where('drafts', (d) => d.room_id === room.id && d.member_id === me.id && !d.dismissed)
+    .map((d) => draftView(d, room)).filter(Boolean).sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 24);
+  // Recent ones, plus anything an open draft points at (however old), so every draft can be resumed.
+  const hIds = new Set(myDrafts.map((d) => d.hybrid_id).filter(Boolean)), rIds = new Set(myDrafts.map((d) => d.render_id).filter(Boolean));
+  const hAll = db.where('hybrids', (h) => h.room_id === room.id), rAll = db.where('renders', (r) => r.room_id === room.id);
+  const hybrids = hAll.filter((h, i) => i >= hAll.length - 12 || hIds.has(h.id)).reverse();
+  const renders = rAll.filter((r, i) => i >= rAll.length - 30 || rIds.has(r.id)).reverse();
   const ledger = db.where('ledger', (l) => l.room_id === room.id);
   const tpl = (id) => { const t = db.get('templates', id); return t ? { id: t.id, title: t.title, thumb_url: media(rel(t.files.thumb)), price_cents: priceCents(estimateCost(t, DEFAULT_ENGINE)),
     prices: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, priceCents(estimateCost(t, e))])) } : null; };
@@ -276,6 +317,7 @@ function roomState(room, me) {
     me: { ...publicMember(me), renders_today: rendersToday(db, me.id) },
     members: members.map(publicMember),
     faces: faces.map(publicFace),
+    my_drafts: myDrafts,
     drafts: hybrids.map((h) => ({ ...publicHybrid(h), template: tpl(h.template_id), face: face(h.face_id),
       likes: likes.filter((l) => l.hybrid_id === h.id).map((l) => l.member_id) })),
     renders: renders.map((r) => ({ ...publicRender(r), template: tpl(r.template_id), face: face(r.face_id) })),
@@ -398,18 +440,25 @@ app.post('/api/rooms/:slug/sources', inRoom(), upload.single('video'), wrap(asyn
     const tmp = `${req.file.path}${path.extname(req.file.originalname || '') || '.mp4'}`;
     fs.renameSync(req.file.path, tmp);
     const src = await createSource(tmp, { title: (req.body.title || req.file.originalname || '').replace(/\.[^.]+$/, ''), room_id: req.room.id, created_by: req.me.id });
-    res.json(publicSource(src));
+    const d = saveDraft(req.room, req.me, null, { source_id: src.id, step: 'trim' });
+    res.json({ ...publicSource(src), draft_id: d.id });
   } catch (e) { bad(res, 400, e.message); } finally { fs.rmSync(req.file.path, { force: true }); }
 }));
 app.post('/api/rooms/:slug/sources/link', inRoom(), wrap(async (req, res) => {
   const recent = db.where('sources', (x) => x.created_by === req.me.id && x.source_url && Date.now() - new Date(x.created_at) < 3600e3).length;
   if (recent >= 15) return bad(res, 429, 'Slow down: 15 links an hour');
   const work = path.join(DATA, 'uploads', `link-${newId()}`);
+  const link = { url: String(req.body?.url || '').slice(0, 500), start: req.body?.start || null, end: req.body?.end || null };
+  const draft = saveDraft(req.room, req.me, null, { link: { ...link, status: 'downloading' }, step: 'trim' });
   try {
     const d = await downloadClip(req.body?.url, { start: req.body?.start, end: req.body?.end, workDir: work, length: SOURCE_WINDOW_S, maxLength: SOURCE_MAX_S, minLength: MIN_TEMPLATE_SECONDS });
     const src = await createSource(d.file, { title: d.title, room_id: req.room.id, created_by: req.me.id, source_url: d.source_url, offset_s: d.start_s });
-    res.json(publicSource(src));
-  } catch (e) { bad(res, 400, e.message); } finally { fs.rmSync(work, { recursive: true, force: true }); }
+    db.update('drafts', draft.id, { source_id: src.id, link: { ...link, status: 'done' }, updated_at: now() });
+    res.json({ ...publicSource(src), draft_id: draft.id });
+  } catch (e) {
+    db.update('drafts', draft.id, { link: { ...link, status: 'failed', error: e.message.slice(0, 300) }, updated_at: now() });
+    bad(res, 400, e.message);
+  } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }));
 app.get('/api/rooms/:slug/sources/:id', inRoom(), (req, res) => {
   const src = db.get('sources', req.params.id);
@@ -440,6 +489,8 @@ app.post('/api/rooms/:slug/sources/:id/template', inRoom(), wrap(async (req, res
       source_url: src.source_url, source_start_s: (src.offset_s || 0) + start, source_id: src.id,
     });
     db.update('templates', t.id, { source_trim: { start, end } });
+    const dr = (req.body?.draft_id && db.get('drafts', req.body.draft_id)) || db.find('drafts', (x) => x.member_id === req.me.id && x.source_id === src.id && !x.dismissed);
+    saveDraft(req.room, req.me, dr?.id, { source_id: src.id, template_id: t.id, hybrid_id: null, render_id: null, character: null, step: 'check' });
     // Re-trimming replaces the earlier unused template from the same video.
     const old = db.get('templates', req.body?.replaces);
     if (old && old.source_id === src.id && old.created_by === req.me.id && !old.renders && old.id !== t.id) db.update('templates', old.id, { status: 'retired' });
@@ -451,6 +502,29 @@ app.get('/api/rooms/:slug/templates/:id', inRoom(), (req, res) => {
   if (!t || (t.room_id && t.room_id !== req.room.id)) return bad(res, 404, 'Template not found');
   if (!t.characters_status && !t.analyzing && t.brief) runCharacters(t.id);
   res.json({ ...publicTemplate(db.get('templates', t.id)), source_trim: t.source_trim || null, made_here: t.room_id === req.room.id });
+});
+// Save where a member is in an edit (template, who gets swapped, face, note). Creates the draft when id is missing.
+app.put('/api/rooms/:slug/drafts', inRoom(), (req, res) => {
+  const b = req.body || {}; const patch = {};
+  if (b.template_id !== undefined) {
+    const t = db.get('templates', b.template_id);
+    if (!t || t.status !== 'live' || (t.room_id && t.room_id !== req.room.id)) return bad(res, 404, 'Template not found');
+    const cur = b.id ? db.get('drafts', b.id) : null;
+    if (cur && cur.template_id !== t.id) Object.assign(patch, { hybrid_id: null, render_id: null, character: null }); // new template, new edit
+    patch.template_id = t.id;
+  }
+  if (b.character !== undefined) patch.character = b.character == null || b.character === '' ? null : Number(b.character);
+  if (b.face_id !== undefined) { const f = b.face_id ? db.get('faces', b.face_id) : null; patch.face_id = f && f.room_id === req.room.id ? f.id : null; }
+  if (b.notes !== undefined) patch.notes = String(b.notes || '').slice(0, 300);
+  if (['check', 'who'].includes(b.step)) patch.step = b.step;
+  const d = saveDraft(req.room, req.me, b.id, patch);
+  res.json({ id: d.id, draft: draftView(d, req.room) });
+});
+app.delete('/api/rooms/:slug/drafts/:id', inRoom(), (req, res) => {
+  const d = db.get('drafts', req.params.id);
+  if (!d || d.room_id !== req.room.id || d.member_id !== req.me.id) return bad(res, 404, 'Draft not found');
+  db.update('drafts', d.id, { dismissed: true, updated_at: now() });
+  res.json(roomState(req.room, req.me));
 });
 app.post('/api/rooms/:slug/templates/link', inRoom(), wrap(async (req, res) => {
   const recent = db.where('templates', (t) => t.created_by === req.me.id && t.source_url && Date.now() - new Date(t.created_at) < 3600e3).length;
@@ -525,7 +599,8 @@ app.post('/api/rooms/:slug/hybrids', inRoom(), wrap(async (req, res) => {
   const ci = req.body?.character == null || req.body.character === '' ? null : Number(req.body.character);
   if (ci != null && !(t.characters || []).some((c) => c.index === ci)) return bad(res, 400, 'Pick someone in the video');
   const h = await createHybrid({ template: t, persona: p, notes: req.body?.notes, room_id: req.room.id, created_by: req.me.id, face_id: f.id, character: ci });
-  res.json(publicHybrid(h));
+  const d = saveDraft(req.room, req.me, req.body?.draft_id, { template_id: t.id, character: ci, face_id: f.id, notes: h.notes, hybrid_id: h.id, render_id: null, step: 'frame' });
+  res.json({ ...publicHybrid(h), draft_id: d.id });
 }));
 app.post('/api/rooms/:slug/hybrids/:id/like', inRoom(), (req, res) => {
   const h = db.get('hybrids', req.params.id);
@@ -549,7 +624,9 @@ app.post('/api/rooms/:slug/renders', inRoom(), (req, res) => {
   if (balanceCents(db, req.room.id) < price) return bad(res, 402, 'Not enough in the pool. Top it up first.', { code: 'low_balance', price_cents: price });
   const r = createRender({ template: t, hybrid: h, engine, direction: h.direction, room_id: req.room.id, created_by: req.me.id, price_cents: price });
   addLedger(db, { room_id: req.room.id, member_id: req.me.id, amount_cents: -price, kind: 'render', ref: r.id, note: t.title });
-  res.json(publicRender(r));
+  const dr = (req.body?.draft_id && db.get('drafts', req.body.draft_id)?.hybrid_id === h.id ? db.get('drafts', req.body.draft_id) : null) || draftForHybrid(req.room, req.me, h.id);
+  const d = saveDraft(req.room, req.me, dr?.id, { template_id: t.id, character: h.character ?? null, face_id: h.face_id, notes: h.notes, hybrid_id: h.id, render_id: r.id, step: 'video' });
+  res.json({ ...publicRender(r), draft_id: d.id });
 });
 app.post('/api/rooms/:slug/renders/:id/remix', inRoom(), wrap(async (req, res) => {
   const r = db.get('renders', req.params.id);
@@ -559,7 +636,8 @@ app.post('/api/rooms/:slug/renders/:id/remix', inRoom(), wrap(async (req, res) =
   const parent = db.get('templates', r.template_id);
   try {
     const t = await createTemplate(path.join(DATA, r.output_path), { title: `Remix: ${parent?.title || 'meme'}`, target, room_id: req.room.id, created_by: req.me.id, parent_render_id: r.id, protect: true });
-    res.json(publicTemplate(t));
+    const d = saveDraft(req.room, req.me, null, { template_id: t.id, step: 'check' });
+    res.json({ ...publicTemplate(t), draft_id: d.id });
   } catch (e) { bad(res, 400, e.message); }
 }));
 
@@ -650,9 +728,30 @@ for (const f of db.list('faces')) if (f.kind === 'member' && f.status === 'pendi
 for (const t of db.list('templates')) if (t.analyzing) db.update('templates', t.id, { analyzing: false });
 for (const p of db.list('personas')) if (!p.hash && p.original_path) { try { db.update('personas', p.id, { hash: fileHash(path.join(DATA, p.original_path)) }); } catch {} }
 for (const t of db.list('templates')) if (t.characters_status === 'finding') db.update('templates', t.id, { characters_status: null });
+// Renders where Kling ignored the persona (image_urls only) and returned the original clip: fail + refund once.
+for (const id of ['5f2b1ab00b']) {
+  const r = db.get('renders', id);
+  if (r && r.status === 'done' && !r.refunded) {
+    db.update('renders', id, { status: 'failed', error: 'The video model skipped the swap and returned the original clip. Refunded to the pool.', updated_at: now() });
+    events.emit('render:failed', id);
+  }
+}
+// Renders interrupted by a restart: if fal already has the job, pick its result up by request id (no second charge).
 for (const r of db.list('renders')) if (!['done', 'failed', 'preview_ready'].includes(r.status)) {
-  db.update('renders', r.id, { status: 'failed', error: `Server restarted mid-render${r.fal_request_id ? ` (fal request ${r.fal_request_id} may still finish on fal)` : ''}` });
+  if (r.fal_request_id && ENGINES[r.engine] && !r.resumed_at) { console.log(`  resuming render ${r.id} (fal ${r.fal_request_id})`); resumeRender(db, r.id, DATA); continue; }
+  db.update('renders', r.id, { status: 'failed', error: 'Server restarted before the video model got the job. Refunded to the pool.' });
   events.emit('render:failed', r.id);
+}
+for (const d of db.list('drafts')) if (d.link?.status === 'downloading') db.update('drafts', d.id, { link: { ...d.link, status: 'failed', error: 'Server restarted while getting the video. Try the link again.' } });
+// Drafts for edits made before drafts existed: the newest frame 1 per member + template + face, with its latest video.
+if (!db.list('drafts').length) {
+  const seen = new Set();
+  for (const h of [...db.where('hybrids', (x) => x.room_id && x.created_by)].reverse()) {
+    const key = `${h.created_by}|${h.template_id}|${h.face_id}`; if (seen.has(key)) continue; seen.add(key);
+    const r = db.where('renders', (x) => x.hybrid_id === h.id).pop();
+    db.insert('drafts', { id: newId(), room_id: h.room_id, member_id: h.created_by, template_id: h.template_id, character: h.character ?? null, face_id: h.face_id, notes: h.notes || null,
+      hybrid_id: h.id, render_id: r?.id || null, step: r ? 'video' : 'frame', created_at: h.created_at, updated_at: r?.updated_at || r?.created_at || h.created_at });
+  }
 }
 
 // Seed templates: seed/templates.txt lists links that become shared templates (one per line:
