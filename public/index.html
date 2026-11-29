@@ -136,6 +136,19 @@ const store = {
 };
 const mem = {}; // fallback when storage is blocked
 const tokenFor = (slug) => store.get(`bloop:tok:${slug}`) || mem[slug] || null;
+const userToken = () => store.get('bloop:user_tok') || mem._user || null;
+const saveUserToken = (tok) => { mem._user = tok; store.set('bloop:user_tok', tok); };
+const clearUserToken = () => { delete mem._user; store.del('bloop:user_tok'); R.user = null; };
+function allLocalMemberTokens() {
+  const toks = new Set(Object.entries(mem).filter(([k, v]) => !k.startsWith('_') && !k.startsWith('d:') && v).map(([, v]) => v));
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('bloop:tok:')) { const v = store.get(k); if (v) toks.add(v); }
+    }
+  } catch {}
+  return [...toks];
+}
 // The edit in progress (server-side draft id), so leaving a page and coming back resumes it.
 const curDraft = () => store.get(`bloop:draft:${R.slug}`) || mem[`d:${R.slug}`] || null;
 const setDraft = (id) => { mem[`d:${R.slug}`] = id || null; if (id) store.set(`bloop:draft:${R.slug}`, id); else store.del(`bloop:draft:${R.slug}`); };
@@ -169,6 +182,8 @@ class ApiError extends Error { constructor(msg, status, body) { super(msg); this
 async function api(method, url, body) {
   const headers = {}; const tok = R.slug && tokenFor(R.slug);
   if (tok) headers['x-bloop-member'] = tok;
+  const utok = userToken();
+  if (utok) headers['x-bloop-user'] = utok;
   let payload;
   if (body instanceof FormData) payload = body;
   else if (body !== undefined) { headers['content-type'] = 'application/json'; payload = JSON.stringify(body); }
@@ -181,7 +196,20 @@ async function api(method, url, body) {
 // ======================================================================
 // Router + state
 // ======================================================================
-const R = { slug: null, state: null, poll: null, view: null, templates: null };
+const R = { slug: null, state: null, poll: null, view: null, templates: null, user: null };
+async function syncMe() {
+  if (!userToken()) { R.user = null; return null; }
+  try {
+    const me = await api('GET', '/api/me');
+    R.user = me.user;
+    if (me.user?.name && !store.get('bloop:name')) store.set('bloop:name', me.user.name);
+    for (const rm of me.rooms || []) saveToken(rm.slug, rm.member_token, rm.name);
+    return me;
+  } catch (e) {
+    if (e.status === 401) clearUserToken();
+    return null;
+  }
+}
 function route() {
   cfg();
   const m = location.pathname.match(/^\/r\/([^/]+)/);
@@ -257,17 +285,25 @@ const cfg = async () => (CFG ||= await fetch('/api/settings').then((r) => r.json
 async function viewStart() {
   clearInterval(R.poll); R.state = null;
   const c = await cfg();
+  const meData = await syncMe();
   const mine = store.get('bloop:rooms', []);
+  const authBtn = R.user
+    ? `<button id="signOut" class="chip" style="padding:6px 10px">${esc(R.user.phone_masked)} · Sign out</button>`
+    : (c.phone_auth ? `<button id="signIn" class="chip" style="padding:6px 10px">Sign in</button>` : '');
   $app.innerHTML = `
-    <div class="logo" style="margin-top:20px">bloop<b>.</b></div>
+    <div class="row" style="margin-top:20px"><div class="logo grow">bloop<b>.</b></div>${authBtn}</div>
     <h1>Start a room</h1>
     <div class="col">
       <input id="roomName" class="field" placeholder="Group chat name" maxlength="40" autocomplete="off">
-      <input id="myName" class="field" placeholder="Your name" maxlength="30" autocomplete="given-name" value="${esc(store.get('bloop:name', ''))}">
+      <input id="myName" class="field" placeholder="Your name" maxlength="30" autocomplete="given-name" value="${esc(store.get('bloop:name', R.user?.name || ''))}">
       ${c.access_code ? `<input id="code" class="field" placeholder="Access code" maxlength="40" autocomplete="off" autocapitalize="off" value="${esc(store.get('bloop:code', ''))}">` : ''}
     </div>
     <button id="create" class="btn">Create room</button>
-    ${mine.length ? `<div class="col" style="margin-top:12px"><span class="label">Your rooms</span>${mine.map((r) => `<a class="card row" style="text-decoration:none;color:var(--text);font-weight:700" href="/r/${encodeURIComponent(r.slug)}">${esc(r.name)}<span class="grow"></span><span class="muted">›</span></a>`).join('')}</div>` : ''}`;
+    ${!R.user && c.phone_auth ? `<button id="findRooms" class="btn ghost sm">Sign in with phone to find your rooms</button>` : ''}
+    ${mine.length ? `<div class="col" style="margin-top:12px"><span class="label">Your rooms${meData ? ' (synced)' : ''}</span>${mine.map((r) => `<a class="card row" style="text-decoration:none;color:var(--text);font-weight:700" href="/r/${encodeURIComponent(r.slug)}">${esc(r.name)}<span class="grow"></span><span class="muted">›</span></a>`).join('')}</div>` : ''}`;
+  $app.querySelector('#signIn')?.addEventListener('click', () => phoneAuthSheet({ onDone: () => viewStart() }));
+  $app.querySelector('#findRooms')?.addEventListener('click', () => phoneAuthSheet({ onDone: () => viewStart() }));
+  $app.querySelector('#signOut')?.addEventListener('click', () => { clearUserToken(); toast('Signed out'); viewStart(); });
   $app.querySelectorAll('a[href^="/r/"]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); history.pushState(null, '', a.getAttribute('href')); route(); }));
   const btn = $app.querySelector('#create');
   btn.onclick = async () => {
@@ -339,7 +375,7 @@ function viewHome() {
     <header class="row">
       <div class="grow col" style="gap:4px"><span style="font-size:22px;font-weight:900;letter-spacing:-.02em">${esc(s.room.name)}</span>
         <button class="avs" id="people" style="background:none;border:0;padding:0" aria-label="Invite">${s.members.slice(0, 7).map((m) => avatar(m)).join('')}<span class="av" style="background:var(--panel);color:var(--text);border-color:var(--bg)">+</span></button></div>
-      ${walletChip()}
+      <div class="row" style="gap:6px">${CFG?.phone_auth && !userToken() ? `<button id="saveRooms" class="chip" style="padding:6px 10px">Sign in</button>` : ''}${walletChip()}</div>
     </header>
     ${asks.map((f) => `
       <section class="card col" style="gap:12px">
@@ -374,6 +410,7 @@ function viewHome() {
         </article>`).join('') : `<div class="empty">No memes yet</div>`}
     </section>`;
   $app.querySelector('#people').onclick = () => inviteSheet();
+  $app.querySelector('#saveRooms')?.addEventListener('click', () => phoneAuthSheet({ onDone: () => render(true) }));
   $app.querySelector('#new').onclick = () => setDraft(null);
   $app.querySelectorAll('[data-draft]').forEach((el) => el.onclick = (e) => {
     const d = s.my_drafts.find((x) => x.id === el.dataset.draft); if (!d) return;
@@ -938,6 +975,60 @@ function inviteSheet(fresh = false) {
     };
     el.querySelector('#done')?.addEventListener('click', closeSheet);
   });
+}
+
+function phoneAuthSheet({ onDone } = {}) {
+  let phone = '';
+  const step1 = () => openSheet(`
+    <h2 style="margin:0;font-size:24px">Sign in with phone</h2>
+    <p class="small muted" style="margin:0">Keep your rooms across devices. We’ll text you a 6-digit code.</p>
+    <input id="ph" class="field" type="tel" autocomplete="tel" placeholder="(555) 123-4567" value="${esc(phone)}">
+    <button id="sendCode" class="btn">Text me a code</button>`, (el) => {
+    const inp = el.querySelector('#ph'); const btn = el.querySelector('#sendCode');
+    setTimeout(() => inp.focus(), 50);
+    const goSend = async () => {
+      phone = inp.value.trim();
+      if (!phone) return toast('Enter your phone number', true);
+      await act(btn, async () => {
+        const r = await api('POST', '/api/auth/start', { phone });
+        toast(r.mock ? 'Mock mode: enter 000000' : `Code sent to ${r.phone_masked}`);
+        step2(r.phone_masked);
+      }, 'Sending');
+    };
+    btn.onclick = goSend;
+    inp.onkeydown = (e) => { if (e.key === 'Enter') goSend(); };
+  });
+  const step2 = (masked) => openSheet(`
+    <h2 style="margin:0;font-size:24px">Enter the code</h2>
+    <p class="small muted" style="margin:0">Sent to ${esc(masked || phone)}</p>
+    <input id="otp" class="field" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" maxlength="10">
+    <button id="verify" class="btn">Sign in</button>
+    <button id="backPh" class="btn ghost sm">Use a different number</button>`, (el) => {
+    const inp = el.querySelector('#otp'); const btn = el.querySelector('#verify');
+    setTimeout(() => inp.focus(), 50);
+    const goVerify = async () => {
+      const code = inp.value.trim();
+      if (!code) return toast('Enter the code', true);
+      await act(btn, async () => {
+        const r = await api('POST', '/api/auth/verify', {
+          phone, code,
+          name: store.get('bloop:name', ''),
+          claim_tokens: allLocalMemberTokens(),
+        });
+        saveUserToken(r.user_token);
+        R.user = r.user;
+        for (const rm of r.rooms || []) saveToken(rm.slug, rm.member_token, rm.name);
+        closeSheet();
+        const n = (r.rooms || []).length;
+        toast(n ? `Signed in · ${n} room${n === 1 ? '' : 's'} synced` : 'Signed in');
+        onDone?.(r);
+      }, 'Checking');
+    };
+    btn.onclick = goVerify;
+    inp.onkeydown = (e) => { if (e.key === 'Enter') goVerify(); };
+    el.querySelector('#backPh').onclick = step1;
+  });
+  step1();
 }
 
 route();

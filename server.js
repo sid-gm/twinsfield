@@ -18,6 +18,7 @@ import {
   COLORS, FREE_TRIAL_CENTS, DEFAULT_DAILY_LIMIT, newId, newToken, slugFor, priceCents,
   balanceCents, rendersToday, addLedger, faceUsable,
 } from './lib/rooms.js';
+import { phoneAuthEnabled, maskPhone, sendCode, checkCode } from './lib/auth.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(ROOT, 'data');
@@ -228,7 +229,7 @@ app.use(express.static(path.join(ROOT, 'public')));
 const bad = (res, code, error, extra = {}) => res.status(code).json({ error, ...extra });
 const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error(e); bad(res, 500, e.message); });
 
-app.get('/api/settings', (_req, res) => res.json({ ...settings(), app: 'bloop', default_engine: DEFAULT_ENGINE, links: hasYtdlp(), access_code: !!ACCESS_CODE, test_topups: TEST_TOPUPS }));
+app.get('/api/settings', (_req, res) => res.json({ ...settings(), app: 'bloop', default_engine: DEFAULT_ENGINE, links: hasYtdlp(), access_code: !!ACCESS_CODE, test_topups: TEST_TOPUPS, phone_auth: phoneAuthEnabled() }));
 app.get('/api/engines', (_req, res) => res.json({ default: DEFAULT_ENGINE, engines: Object.fromEntries(Object.entries(ENGINES).map(([k, v]) => [k, v.name])) }));
 
 // Link → template: yt-dlp grabs ~11s starting at `start` (or the link's own ?t=), then the normal template prep runs.
@@ -329,14 +330,75 @@ function roomState(room, me) {
   };
 }
 
+// ----- phone auth (Twilio Verify) -----
+const authUser = (req) => {
+  const tok = String(req.get('x-bloop-user') || '').trim();
+  return tok ? db.find('users', (u) => u.token === tok) : null;
+};
+const publicUser = (u) => u && ({ id: u.id, phone_masked: maskPhone(u.phone), name: u.name || null, created_at: u.created_at });
+function userRooms(u) {
+  if (!u) return [];
+  return db.where('members', (m) => m.user_id === u.id)
+    .map((m) => {
+      const r = db.get('rooms', m.room_id);
+      return r ? { slug: r.slug, name: r.name, member_id: m.id, member_name: m.name, member_token: m.token, balance_cents: balanceCents(db, r.id), created_at: m.created_at } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+}
+function claimMemberTokens(u, tokens) {
+  if (!u || !Array.isArray(tokens)) return;
+  for (const tok of tokens) {
+    if (typeof tok !== 'string' || !tok) continue;
+    const m = db.find('members', (x) => x.token === tok);
+    if (m && !m.user_id) db.update('members', m.id, { user_id: u.id });
+  }
+}
+
+app.post('/api/auth/start', wrap(async (req, res) => {
+  if (!phoneAuthEnabled()) return bad(res, 503, 'Phone sign-in is not configured yet.');
+  try {
+    const r = await sendCode(req.body?.phone);
+    res.json({ ok: true, phone_masked: maskPhone(r.phone), mock: !!r.mock });
+  } catch (e) { bad(res, 400, e.message); }
+}));
+
+app.post('/api/auth/verify', wrap(async (req, res) => {
+  if (!phoneAuthEnabled()) return bad(res, 503, 'Phone sign-in is not configured yet.');
+  try {
+    const { phone } = await checkCode(req.body?.phone, req.body?.code);
+    const name = String(req.body?.name || '').trim().slice(0, 30) || null;
+    let user = db.find('users', (u) => u.phone === phone);
+    if (!user) user = db.insert('users', { id: newId(), phone, name, token: newToken(), created_at: now() });
+    else if (name && !user.name) user = db.update('users', user.id, { name });
+    claimMemberTokens(user, req.body?.claim_tokens);
+    res.json({ user_token: user.token, user: publicUser(user), rooms: userRooms(user) });
+  } catch (e) { bad(res, 400, e.message); }
+}));
+
+app.get('/api/me', (req, res) => {
+  const user = authUser(req);
+  if (!user) return bad(res, 401, 'Not signed in');
+  res.json({ user: publicUser(user), rooms: userRooms(user) });
+});
+
+app.post('/api/me/claim', (req, res) => {
+  const user = authUser(req);
+  if (!user) return bad(res, 401, 'Not signed in');
+  claimMemberTokens(user, req.body?.tokens);
+  res.json({ user: publicUser(user), rooms: userRooms(user) });
+});
+
 // Create a room: the creator becomes its first member.
 app.post('/api/rooms', (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 40);
   const creator = String(req.body?.creator_name || '').trim().slice(0, 30) || 'Me';
   if (!name) return bad(res, 400, 'Name your room');
   if (ACCESS_CODE && String(req.body?.access_code || '').trim().toLowerCase() !== ACCESS_CODE.toLowerCase()) return bad(res, 403, 'That access code didn’t work', { code: 'access_code' });
+  const user = authUser(req);
+  if (user && !user.name && creator && creator !== 'Me') db.update('users', user.id, { name: creator });
   const room = db.insert('rooms', { id: newId(), name, slug: slugFor(name, (s) => !!roomBySlug(s)), daily_limit: DEFAULT_DAILY_LIMIT, created_at: now() });
-  const me = db.insert('members', { id: newId(), room_id: room.id, name: creator, token: newToken(), color: COLORS[0], created_at: now() });
+  const me = db.insert('members', { id: newId(), room_id: room.id, user_id: user?.id || null, name: creator, token: newToken(), color: COLORS[0], created_at: now() });
   db.update('rooms', room.id, { created_by: me.id });
   if (req.body?.free_trial !== false && FREE_TRIAL_CENTS > 0) addLedger(db, { room_id: room.id, member_id: null, amount_cents: FREE_TRIAL_CENTS, kind: 'trial', note: 'Free trial' });
   res.json({ token: me.token, ...roomState(room, me) });
@@ -359,10 +421,16 @@ app.get('/api/rooms/:slug/preview', (req, res) => {
 app.post('/api/rooms/:slug/join', (req, res) => {
   const room = roomBySlug(req.params.slug);
   if (!room) return bad(res, 404, 'Room not found');
-  const name = String(req.body?.name || '').trim().slice(0, 30);
+  const user = authUser(req);
+  if (user) {
+    const existing = db.find('members', (m) => m.room_id === room.id && m.user_id === user.id);
+    if (existing) return res.json({ token: existing.token, ...roomState(room, existing) });
+  }
+  const name = String(req.body?.name || user?.name || '').trim().slice(0, 30);
   if (!name) return bad(res, 400, 'Tell the room your name');
+  if (user && !user.name) db.update('users', user.id, { name });
   const count = db.where('members', (m) => m.room_id === room.id).length;
-  const me = db.insert('members', { id: newId(), room_id: room.id, name, token: newToken(), color: COLORS[count % COLORS.length], created_at: now() });
+  const me = db.insert('members', { id: newId(), room_id: room.id, user_id: user?.id || null, name, token: newToken(), color: COLORS[count % COLORS.length], created_at: now() });
   res.json({ token: me.token, ...roomState(room, me) });
 });
 
