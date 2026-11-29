@@ -86,6 +86,8 @@ textarea.field{height:auto;min-height:84px;padding:14px 16px;resize:vertical;fon
 .tl-win .h{position:absolute;top:-3px;bottom:-3px;width:22px;background:var(--accent);touch-action:none;display:grid;place-items:center}
 .tl-win .h::after{content:'';width:3px;height:22px;border-radius:2px;background:#141a00}
 .tl-win .h.l{left:-3px;border-radius:12px 0 0 12px}.tl-win .h.r{right:-3px;border-radius:0 12px 12px 0}
+.tfield{width:64px;height:30px;padding:0 6px;border-radius:8px;border:1px solid #ffffff1f;background:#1b1b21;color:var(--text);font:inherit;font-variant-numeric:tabular-nums;text-align:center}
+.tfield:focus{outline:none;border-color:var(--accent)}
 .tl-ph{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}
 .ov{position:relative;height:16px;border-radius:8px;background:#22222a;touch-action:none}
 .ov i{position:absolute;top:3px;bottom:3px;background:var(--accent);border-radius:4px}
@@ -388,15 +390,17 @@ function linkSheet(prefill) {
     <h2 style="margin:0;font-size:22px">Paste a link</h2>
     <div class="row" style="gap:8px"><input id="u" class="field grow" type="url" inputmode="url" placeholder="https://…" value="${esc(prefill)}" autocomplete="off">
       ${navigator.clipboard?.readText ? '<button class="btn ghost sm" id="paste" style="width:auto;padding:0 14px">Paste</button>' : ''}</div>
-    <div class="col" style="gap:8px"><label class="small muted" for="st">Start at</label><input id="st" class="field" inputmode="numeric" placeholder="0:00" maxlength="8"></div>
+    <div class="row" style="gap:12px">
+      <div class="col grow" style="gap:8px"><label class="small muted" for="st">Start at</label><input id="st" class="field" inputmode="numeric" placeholder="0:00" maxlength="8"></div>
+      <div class="col grow" style="gap:8px"><label class="small muted" for="en">End at <span style="opacity:.7">(optional)</span></label><input id="en" class="field" inputmode="numeric" placeholder="start + 2:00" maxlength="8"></div></div>
     <button class="btn" id="ok">Get the video</button>`, (el) => {
-    const u = el.querySelector('#u'); const st = el.querySelector('#st'); const ok = el.querySelector('#ok');
+    const u = el.querySelector('#u'); const st = el.querySelector('#st'); const en = el.querySelector('#en'); const ok = el.querySelector('#ok');
     if (!prefill) u.focus();
     el.querySelector('#paste')?.addEventListener('click', async () => { try { u.value = (await navigator.clipboard.readText()).trim(); } catch { toast('Couldn’t read the clipboard', true); } });
     ok.onclick = () => act(ok, async () => {
       let url = u.value.trim(); if (!url) throw new Error('Paste a link');
       if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-      const src = await api('POST', `/api/rooms/${R.slug}/sources/link`, { url, start: st.value.trim() || undefined });
+      const src = await api('POST', `/api/rooms/${R.slug}/sources/link`, { url, start: st.value.trim() || undefined, end: en.value.trim() || undefined });
       closeSheet(); go(`trim/${src.id}`);
     }, 'Grabbing the clip…');
   });
@@ -430,7 +434,8 @@ async function viewTrim(srcId, fromPoll, replaces) {
   $app.innerHTML = `
     ${header(src.title, '#pick')}
     <video id="pv" class="media" style="max-height:42dvh" src="${esc(src.preview_url)}" playsinline muted autoplay preload="auto"></video>
-    <div class="row"><b id="len" style="font-size:18px"></b><span class="small muted" id="rng"></span><span class="grow"></span>
+    <div class="row"><b id="len" style="font-size:18px"></b>
+      <span class="row small muted" style="gap:4px"><input id="ts" class="tfield" inputmode="decimal" aria-label="Start time" autocomplete="off">–<input id="te" class="tfield" inputmode="decimal" aria-label="End time" autocomplete="off"></span><span class="grow"></span>
       <button class="icon" id="snd" aria-label="Sound">🔇</button><button class="icon" id="play" aria-label="Play">❚❚</button></div>
     ${dur > span ? `<div class="ov" id="ov"><i id="ovSel"></i><b id="ovView"></b></div>` : ''}
     <div class="tl" id="tl"><div class="tl-strip" id="strip"></div><div class="tl-dim l" id="dimL"></div><div class="tl-dim r" id="dimR"></div>
@@ -457,7 +462,7 @@ async function viewTrim(srcId, fromPoll, replaces) {
     $app.querySelector('#dimL').style.width = `${Math.max(0, x(sel.start))}px`;
     $app.querySelector('#dimR').style.left = `${x(sel.end)}px`;
     $app.querySelector('#len').textContent = `${(sel.end - sel.start).toFixed(1)}s`;
-    $app.querySelector('#rng').textContent = `${fmtT(sel.start + src.offset_s)} – ${fmtT(sel.end + src.offset_s)}`;
+    for (const [el, t] of [[$app.querySelector('#ts'), sel.start], [$app.querySelector('#te'), sel.end]]) if (document.activeElement !== el) el.value = fmtT(t + (src.offset_s || 0));
     const ov = $app.querySelector('#ov');
     if (ov) { const k = ov.clientWidth / dur; Object.assign($app.querySelector('#ovSel').style, { left: `${sel.start * k}px`, width: `${Math.max(3, (sel.end - sel.start) * k)}px` }); Object.assign($app.querySelector('#ovView').style, { left: `${vs * k}px`, width: `${span * k}px` }); }
   };
@@ -474,14 +479,42 @@ async function viewTrim(srcId, fromPoll, replaces) {
   v.onplay = () => (playBtn.textContent = '❚❚'); v.onpause = () => (playBtn.textContent = '▶');
   playBtn.onclick = () => { if (v.paused) { if (v.currentTime >= sel.end - 0.05) v.currentTime = sel.start; v.play(); } else v.pause(); };
   $app.querySelector('#snd').onclick = (e) => { v.muted = !v.muted; e.currentTarget.textContent = v.muted ? '🔇' : '🔊'; if (v.paused) v.play(); };
+  // Move one edge to `t` (source seconds). The other edge stays put unless the length would leave [MIN, MAX].
+  const setEdge = (edge, t, s0 = sel) => {
+    if (edge === 'start') {
+      const s = Math.max(0, Math.min(t, dur - MIN));
+      sel.start = s; sel.end = Math.min(dur, Math.max(s + MIN, Math.min(s0.end, s + MAX)));
+    } else {
+      const e = Math.min(dur, Math.max(t, MIN));
+      sel.end = e; sel.start = Math.max(0, Math.min(e - MIN, Math.max(s0.start, e - MAX)));
+    }
+  };
+  // Typed times are in the original video's clock (offset_s + source time), like the label shows.
+  const parseT = (v) => {
+    const s = String(v).trim(); if (!s) return NaN;
+    return s.split(':').reduce((a, n) => a * 60 + Number(n), 0);
+  };
+  const tIn = { start: $app.querySelector('#ts'), end: $app.querySelector('#te') };
+  for (const edge of ['start', 'end']) {
+    const el = tIn[edge];
+    const commit = () => {
+      const t = parseT(el.value) - (src.offset_s || 0);
+      if (Number.isFinite(t)) { setEdge(edge, t); v.currentTime = edge === 'end' ? Math.max(sel.start, sel.end - 1) : sel.start; frames(); }
+      else toast('Use m:ss, like 1:05.5', true);
+      el.blur(); paint();
+    };
+    el.addEventListener('change', commit);
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); el.blur(); } if (e.key === 'Escape') { el.value = ''; el.blur(); paint(); } });
+  }
   // Drag: left handle, right handle, or the whole window.
   const drag = (el, mode) => el.addEventListener('pointerdown', (e) => {
     e.preventDefault(); e.stopPropagation(); el.setPointerCapture(e.pointerId);
     const x0 = e.clientX, s0 = { ...sel }; const wasPlaying = !v.paused; v.pause();
     const move = (ev) => {
       const dt = ((ev.clientX - x0) / W()) * span;
-      if (mode === 'l') sel.start = Math.max(0, Math.max(s0.end - MAX, Math.min(s0.start + dt, s0.end - MIN)));
-      else if (mode === 'r') sel.end = Math.min(dur, Math.min(s0.start + MAX, Math.max(s0.end + dt, s0.start + MIN)));
+      // A handle moves freely; past the max length it drags the other edge along.
+      if (mode === 'l') setEdge('start', s0.start + dt, s0);
+      else if (mode === 'r') setEdge('end', s0.end + dt, s0);
       else { const len = s0.end - s0.start; sel.start = Math.max(0, Math.min(dur - len, s0.start + dt)); sel.end = sel.start + len; }
       v.currentTime = mode === 'r' ? sel.end - 0.05 : sel.start;
       paint();

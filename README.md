@@ -28,7 +28,7 @@ Manual: `cp .env.example .env` (add `FAL_KEY`), `npm install`, `npm start` → h
 | Pick template | Search the shared + room library (each tile shows its usability score), upload a video, or **paste a link** (TikTok, YouTube, Instagram, X, Reddit, direct .mp4) with an optional start time. |
 | Trim | Uploads and links open a trimmer: looping preview, filmstrip with start/end handles (3–10s), overview bar for long videos, and the first and last frame. |
 | Template check | Usability score (0–100) with plain checks, who gets swapped (editable) and what's kept. **Use this template** or **Re-trim**. |
-| Who's going in | Faces in the room, Take a selfie, Add someone (a member, who must approve, or a pet), optional note. |
+| Who's going in | Faces in the room, Take a selfie, Add someone (a member or a pet), optional note. |
 | Frame 1 | The hybrid still (free). Room likes, Try again, Tweak, **Make video** (paid from the pool). |
 | Result | Video plays; **Send to the chat** shares the .mp4 file (Web Share API), download fallback on desktop. |
 | Pool | Balance, +$5/$10/$20, who chipped in, activity, daily limit per person. |
@@ -36,7 +36,7 @@ Manual: `cp .env.example .env` (add `FAL_KEY`), `npm install`, `npm start` → h
 **Rules (server-enforced):**
 - The room link is the only way in. Joining needs just a name; the browser keeps a member token. No phone or sign-up.
 - Any member can make frame 1, like, make a video from the pool and top up.
-- A selfie and a pet photo are usable right away. A photo of another member waits until that member approves it in the room.
+- Selfies, pet photos and photos of other members are all usable right away (no consent step).
 - Price = fal cost × `BLOOP_MARKUP` (default 1). It's debited when the render starts and refunded automatically if it fails.
 - New rooms get a `BLOOP_FREE_TRIAL_CENTS` credit (default $5). Daily limit per person defaults to 3.
 - Top-ups are test payments for now.
@@ -56,6 +56,7 @@ Manual: `cp .env.example .env` (add `FAL_KEY`), `npm install`, `npm start` → h
 ### Links → templates
 
 `yt-dlp` downloads 2 minutes from the start time (`Start at`, or the link's own `?t=`) at ≤1080p into the trimmer,
+or exactly `Start at` → `End at` when an end time is given (up to 10 minutes),
 then the chosen 3–10s is cut frame-accurately from that download and the normal template prep runs. If a site doesn't allow partial downloads, the whole video is
 fetched and cut locally. Links to private networks are refused. `start.command` installs yt-dlp with Homebrew if it's missing.
 Sites change often, so run `brew upgrade yt-dlp` when a link that used to work starts failing.
@@ -117,6 +118,14 @@ face/person toggle are gone. They're in git history if needed.
 
 The repo deploys as one Docker container (Node 22 + ffmpeg + yt-dlp). See `Dockerfile` and `railway.json`.
 
+**Data and media in production** (both optional, see `.env.example`):
+- `DATABASE_URL` → Postgres instead of `data/db.json`. Rows are kept in memory and written through in the
+  background; an empty database imports `data/db.json` on first start.
+- `R2_*` → finished media (templates, personas, stills, renders) is copied to a Cloudflare R2 bucket and
+  browsers load it from `R2_PUBLIC_URL`. Existing files are copied on startup. `/media/…` redirects to R2 when the
+  local copy is gone. The bucket needs a CORS rule allowing `GET` from the app's domain (the share button fetches the video).
+- The volume at `/app/data` is still the working copy that ffmpeg reads; keep it.
+
 1. Railway → New Project → Deploy from GitHub repo → pick this repo.
 2. Service → Settings → **Volumes** → add a volume mounted at **`/app/data`** (holds `db.json` and every video/image).
 3. Service → **Variables**:
@@ -135,5 +144,5 @@ The repo deploys as one Docker container (Node 22 + ffmpeg + yt-dlp). See `Docke
 Add credit to a room: `curl -u :$ADMIN_PASSWORD -XPOST https://<domain>/api/admin/rooms/<slug>/credit -H 'content-type: application/json' -d '{"amount_cents":1000}'`.
 List rooms: `curl -u :$ADMIN_PASSWORD https://<domain>/api/admin/rooms`.
 
-Keep it at **one replica**: the JSON database and in-flight renders live in one process. A redeploy fails renders that are running
+Keep it at **one replica**: the database cache and in-flight renders live in one process. A redeploy fails renders that are running
 (they're refunded to the pool automatically). YouTube often blocks downloads from cloud servers; TikTok/Instagram/X/Reddit links usually work.

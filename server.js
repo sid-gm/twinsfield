@@ -4,7 +4,8 @@ import multer from 'multer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDb } from './lib/db.js';
+import { openDb } from './lib/db.js';
+import { createStorage } from './lib/storage.js';
 import { prepareTemplate, makePreview, cutClip, frameAt, MIN_TEMPLATE_SECONDS, MAX_TEMPLATE_SECONDS } from './lib/media.js';
 import { analyzeTemplate, fallbackBrief, usability } from './lib/brief.js';
 import { buildPersona } from './lib/persona.js';
@@ -20,8 +21,12 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(ROOT, 'data');
 for (const d of ['uploads', 'templates', 'renders', 'personas', 'hybrids', 'sources']) fs.mkdirSync(path.join(DATA, d), { recursive: true });
 
-const db = createDb(DATA);
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { db.flush(); process.exit(0); });
+const db = await openDb(DATA);
+const storage = await createStorage(db, DATA);
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => {
+  const bye = setTimeout(() => process.exit(0), 8000); // don't hang a redeploy if the database is unreachable
+  db.close().catch((e) => console.error('db close:', e.message)).finally(() => { clearTimeout(bye); process.exit(0); });
+});
 
 // Stored template paths are absolute; if the folder moved (or another Mac runs it), re-root them under ./data.
 const reroot = (p) => (p && !fs.existsSync(p) && p.includes(`${path.sep}data${path.sep}`) ? path.join(DATA, p.split(`${path.sep}data${path.sep}`).pop()) : p);
@@ -29,7 +34,7 @@ for (const t of db.list('templates')) for (const k of Object.keys(t.files || {})
 
 const upload = multer({ dest: path.join(DATA, 'uploads'), limits: { fileSize: 300 * 1024 * 1024 } });
 const rel = (p) => path.relative(DATA, p);
-const media = (p) => (p ? `/media/${p}` : null);
+const media = (p) => (p ? storage.url(p) : null);
 const now = () => new Date().toISOString();
 const DEFAULT_ENGINE = ENGINES[process.env.BLOOP_ENGINE] ? process.env.BLOOP_ENGINE : 'kling';
 
@@ -173,6 +178,11 @@ const STUDIO_API = /^\/api\/(templates|personas|hybrids|renders)(\/|$)/;
 app.use((req, res, next) => (req.path === '/studio' || req.path === '/studio.html' || STUDIO_API.test(req.path) || req.path.startsWith('/api/admin/') ? adminOnly(req, res, next) : next()));
 
 app.use('/media', express.static(DATA));
+// Local copy gone (e.g. a new container without the volume) but it's in R2: send the browser there.
+app.use('/media', (req, res, next) => {
+  const remote = storage.remoteUrl(decodeURIComponent(req.path.replace(/^\/+/, '')));
+  remote ? res.redirect(302, remote) : next();
+});
 app.get('/studio', (_req, res) => res.sendFile(path.join(ROOT, 'public', 'studio.html')));
 app.use(express.static(path.join(ROOT, 'public')));
 const bad = (res, code, error, extra = {}) => res.status(code).json({ error, ...extra });
@@ -185,7 +195,7 @@ app.get('/api/engines', (_req, res) => res.json({ default: DEFAULT_ENGINE, engin
 async function templateFromLink(body, extra = {}) {
   const work = path.join(DATA, 'uploads', `link-${newId()}`);
   try {
-    const d = await downloadClip(body?.url, { start: body?.start, workDir: work });
+    const d = await downloadClip(body?.url, { start: body?.start, end: body?.end, workDir: work, minLength: MIN_TEMPLATE_SECONDS, maxLength: MAX_TEMPLATE_SECONDS });
     const title = String(body?.title || '').trim() || d.title;
     return await createTemplate(d.file, { title, source_url: d.source_url, source_start_s: d.start_s, direction: body?.direction, ...extra });
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
@@ -342,7 +352,8 @@ async function createSource(file, { title, room_id, created_by, source_url = nul
     return db.insert('sources', { id, room_id, created_by, title: (title || 'Untitled').slice(0, 120), source_url, offset_s, ...p, files: { ...p.files, source: src }, created_at: now() });
   } catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
 }
-const SOURCE_WINDOW_S = 120; // links: the trimmer gets 2 minutes from the start time
+const SOURCE_WINDOW_S = 120; // links: the trimmer gets 2 minutes from the start time…
+const SOURCE_MAX_S = 600;    // …or start→end when "End at" is given, up to 10 minutes
 app.post('/api/rooms/:slug/sources', inRoom(), upload.single('video'), wrap(async (req, res) => {
   if (!req.file) return bad(res, 400, 'Attach a video');
   try {
@@ -358,7 +369,7 @@ app.post('/api/rooms/:slug/sources/link', inRoom(), wrap(async (req, res) => {
   if (recent >= 15) return bad(res, 429, 'Slow down: 15 links an hour');
   const work = path.join(DATA, 'uploads', `link-${newId()}`);
   try {
-    const d = await downloadClip(req.body?.url, { start: req.body?.start, workDir: work, length: SOURCE_WINDOW_S });
+    const d = await downloadClip(req.body?.url, { start: req.body?.start, end: req.body?.end, workDir: work, length: SOURCE_WINDOW_S, maxLength: SOURCE_MAX_S, minLength: MIN_TEMPLATE_SECONDS });
     const src = await createSource(d.file, { title: d.title, room_id: req.room.id, created_by: req.me.id, source_url: d.source_url, offset_s: d.start_s });
     res.json(publicSource(src));
   } catch (e) { bad(res, 400, e.message); } finally { fs.rmSync(work, { recursive: true, force: true }); }
@@ -421,8 +432,7 @@ app.patch('/api/rooms/:slug/templates/:id', inRoom(), (req, res) => {
 });
 
 // ----- faces (consent) -----
-// kind: 'self' (my selfie: approved), 'member' (another member: waits for them to approve),
-//       'pet' (approved)
+// kind: 'self' (my selfie), 'member' (another member), 'pet': all usable right away.
 app.post('/api/rooms/:slug/faces', inRoom(), upload.single('image'), (req, res) => {
   if (!req.file) return bad(res, 400, 'Attach a photo');
   if (/^(video|audio|text)\//.test(req.file.mimetype)) { fs.rmSync(req.file.path, { force: true }); return bad(res, 400, 'That file is not a photo'); }
@@ -432,7 +442,7 @@ app.post('/api/rooms/:slug/faces', inRoom(), upload.single('image'), (req, res) 
     subject = db.get('members', req.body.subject_member_id);
     if (!subject || subject.room_id !== req.room.id) { fs.rmSync(req.file.path, { force: true }); return bad(res, 400, 'Pick who this is'); }
     if (subject.id === req.me.id) return bad(res, 400, 'That’s you: use “Take a selfie”');
-    label = subject.name; status = 'pending';
+    label = subject.name; status = 'approved'; // no consent step: usable right away
   } else if (kind === 'self') {
     label = req.me.name; status = 'approved';
     // One selfie per member: replace the old one.
@@ -596,6 +606,7 @@ app.get(['/', '/r/:slug'], (_req, res) => res.sendFile(path.join(ROOT, 'public',
 for (const p of db.list('personas')) if (!['done', 'failed'].includes(p.status)) db.update('personas', p.id, { status: 'failed', error: 'Server restarted mid-build' });
 for (const h of db.list('hybrids')) if (!['done', 'failed'].includes(h.status)) db.update('hybrids', h.id, { status: 'failed', error: 'Server restarted mid-generation' });
 for (const f of db.list('faces')) if (f.kind === 'self' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // selfies no longer wait on a phone check
+for (const f of db.list('faces')) if (f.kind === 'member' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // member faces no longer wait for consent
 for (const t of db.list('templates')) if (t.analyzing) db.update('templates', t.id, { analyzing: false });
 for (const r of db.list('renders')) if (!['done', 'failed', 'preview_ready'].includes(r.status)) {
   db.update('renders', r.id, { status: 'failed', error: `Server restarted mid-render${r.fal_request_id ? ` (fal request ${r.fal_request_id} may still finish on fal)` : ''}` });
@@ -606,5 +617,7 @@ const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT, () => {
   const s = settings();
   console.log(`\n  bloop → http://localhost:${PORT}   (studio: /studio)`);
-  console.log(`  mode: ${s.mock ? 'MOCK (no fal calls)' : s.has_key ? 'LIVE (fal)' : 'LIVE but FAL_KEY missing!'} · engine ${ENGINES[DEFAULT_ENGINE].name}\n`);
+  console.log(`  mode: ${s.mock ? 'MOCK (no fal calls)' : s.has_key ? 'LIVE (fal)' : 'LIVE but FAL_KEY missing!'} · engine ${ENGINES[DEFAULT_ENGINE].name}`);
+  console.log(`  data: ${db.kind === 'postgres' ? 'Postgres' : 'data/db.json'} · media: ${storage.enabled ? `R2 (${process.env.R2_BUCKET})` : 'local data/'}\n`);
+  if (storage.enabled) storage.backfill().then((n) => n && console.log(`  r2: copied ${n} existing files`)).catch((e) => console.error('r2 backfill:', e.message));
 });

@@ -30,12 +30,12 @@ Errors are `{ error, code? }`. Codes the client should handle: `not_member` (401
 | GET | `/api/rooms/:slug/templates?q=&scope=room` | member | | templates (shared + this room's) |
 | POST | `/api/rooms/:slug/templates` | member | multipart `video`, `title?` | template |
 | POST | `/api/rooms/:slug/sources` | member | multipart `video` | source (for the trimmer: `preview_url`, `strip_url`, `strip_frames`, `duration_s`, `min_s`, `max_s`) |
-| POST | `/api/rooms/:slug/sources/link` | member | `{ url, start? }` | source (2 minutes from `start`; `offset_s` = where it begins in the original) |
+| POST | `/api/rooms/:slug/sources/link` | member | `{ url, start?, end? }` | source (2 minutes from `start`, or exactly `start`→`end` when `end` is given, 3s–10min; `offset_s` = where it begins in the original) |
 | GET | `/api/rooms/:slug/sources/:id` | member | | source |
 | GET | `/api/rooms/:slug/sources/:id/frame?t=` | anyone with the ids | | JPEG still at `t` seconds (cached) |
 | POST | `/api/rooms/:slug/sources/:id/template` | member | `{ start, end, replaces? }` (seconds, 3–10s apart) | template; `replaces` retires the earlier unused trim |
 | GET | `/api/rooms/:slug/templates/:id` | member | | template + `source_trim`, `made_here` |
-| POST | `/api/rooms/:slug/templates/link` | member | `{ url, start? }` (`"0:08"`, `"8"`, `"1m5s"`; default: the link's `?t=`) | template, or 400 with a readable error (15 links/hour per member) |
+| POST | `/api/rooms/:slug/templates/link` | member | `{ url, start?, end? }` (`"0:08"`, `"8"`, `"1m5s"`; default start: the link's `?t=`; `end` 3–10s after start) | template, or 400 with a readable error (15 links/hour per member) |
 | PATCH | `/api/rooms/:slug/templates/:id` | member | `{ main_subject }` (room templates only) | template |
 | POST | `/api/rooms/:slug/faces` | member | multipart `image`, `kind: self\|member\|pet`, `subject_member_id?`, `label?` | face |
 | POST | `/api/rooms/:slug/faces/:id/decide` | the person in it | `{ approve: bool }` | state |
@@ -402,7 +402,7 @@ curl -s -H "$J" -d '{"target":"the tabby cat on his lap"}' $B/api/renders/$R/rem
 | Polling only | Add webhooks or an event stream so the bot can reply when a job finishes instead of polling. |
 | No `GET /api/templates/:id`, no list for personas/hybrids | The bot needs to fetch one object and resume a conversation's state. |
 | No delete endpoints | Users should be able to delete their photos and personas (privacy). |
-| No consent step for third-party faces | Replacing a friend needs their OK (e.g. a tapback in the group) before rendering. |
+| No consent step for faces | Member faces are approved on upload. `/faces/:id/decide` still works for declining one. |
 | JSON file store, local media | Move to Postgres/Supabase + object storage; keep the same object shapes. |
 | No idempotency keys | A retried bot message could double-charge a render. |
 | Restarts kill jobs | Use fal's queue IDs + webhooks so jobs resume after a restart. |
