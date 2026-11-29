@@ -8,3 +8,4 @@ _to_delete/
 # template import lists
 links*.txt
 *.results.csv
+eval-out/

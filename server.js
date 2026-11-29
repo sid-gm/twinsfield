@@ -63,8 +63,8 @@ const publicPersona = (p) => p && ({
 const publicHybrid = (h) => h && ({
   id: h.id, template_id: h.template_id, persona_id: h.persona_id, face_id: h.face_id || null, room_id: h.room_id || null,
   created_by: h.created_by || null, status: h.status, error: h.error || null,
-  image_url: media(h.image_path), character: h.character ?? null,
-  stills: (h.stills || []).map((k) => ({ at_s: k.at_s, status: k.status, error: k.error || null, image_url: media(k.image_path), frame_url: media(k.frame_path) })), target: h.brief?.main_subject || null, notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
+  image_url: media(h.image_path), character: h.character ?? null, still_check: h.still_check || null,
+  stills: (h.stills || []).map((k) => ({ at_s: k.at_s, status: k.status, error: k.error || null, check: k.check || null, image_url: media(k.image_path), frame_url: media(k.frame_path) })), target: h.brief?.main_subject || null, notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
 });
 const publicRender = (r) => ({
   id: r.id, group_id: r.group_id || null, template_id: r.template_id, persona_id: r.persona_id || null, hybrid_id: r.hybrid_id || null,
@@ -77,7 +77,7 @@ const publicRender = (r) => ({
   latency_s: r.latency_s ?? null, created_at: r.created_at,
   output_url: media(r.output_path), persona: r.persona_id ? publicPersona(db.get('personas', r.persona_id)) : null,
   hybrid: r.hybrid_id ? publicHybrid(db.get('hybrids', r.hybrid_id)) : null,
-  retried: !!r.retried, swap_check: r.swap_check ? { ok: r.swap_check.ok, frames: r.swap_check.frames || null, reason: r.swap_check.reason || null } : null,
+  retried: !!r.retried, swap_check: r.swap_check ? { ok: r.swap_check.ok, ssim: r.swap_check.ssim ?? null, noop: !!r.swap_check.noop, frames: r.swap_check.frames || null, reason: r.swap_check.reason || null } : null,
   attempts: (r.attempts || []).map((a) => ({ engine: a.engine, reason: a.swap_check?.reason || null, frames: a.swap_check?.frames || null, output_url: media(a.output_path) })),
   protect: r.protect ? { region: r.protect.region || null, error: r.protect.error || null, full_url: media(r.protect.full_path) } : null,
 });
