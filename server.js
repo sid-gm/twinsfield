@@ -8,6 +8,7 @@ import { openDb } from './lib/db.js';
 import { createStorage } from './lib/storage.js';
 import { prepareTemplate, makePreview, cutClip, frameAt, MIN_TEMPLATE_SECONDS, MAX_TEMPLATE_SECONDS } from './lib/media.js';
 import { analyzeTemplate, fallbackBrief, usability } from './lib/brief.js';
+import { findCharacters } from './lib/characters.js';
 import { buildPersona } from './lib/persona.js';
 import { downloadClip, hasYtdlp, parseTime } from './lib/fetchvideo.js';
 import { buildHybrid, HYBRID_PRICE } from './lib/hybrid.js';
@@ -48,6 +49,8 @@ const publicTemplate = (t) => ({
   clip_url: media(rel(t.files.clip)), thumb_url: media(rel(t.files.thumb)), frame_url: media(rel(t.files.frame)),
   brief: brief(t), analyzing: !!t.analyzing,
   remix_of: t.parent_render_id || null, protect: !!t.protect, source_url: t.source_url || null, source_start_s: t.source_start_s ?? null, source_id: t.source_id || null, usability: usability(t),
+  characters_status: t.characters_status || null, main_character: t.main_character ?? null,
+  characters: (t.characters || []).map((c) => ({ index: c.index, label: c.label, box: c.box, mask_url: media(c.mask_path) })),
   est_cost: Object.fromEntries(Object.keys(ENGINES).map((e) => [e, estimateCost(t, e)])), hybrid_cost: HYBRID_PRICE,
   price_cents: priceCents(estimateCost(t, DEFAULT_ENGINE)),
 });
@@ -59,7 +62,7 @@ const publicPersona = (p) => p && ({
 const publicHybrid = (h) => h && ({
   id: h.id, template_id: h.template_id, persona_id: h.persona_id, face_id: h.face_id || null, room_id: h.room_id || null,
   created_by: h.created_by || null, status: h.status, error: h.error || null,
-  image_url: media(h.image_path), notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
+  image_url: media(h.image_path), character: h.character ?? null, target: h.brief?.main_subject || null, notes: h.notes || null, prompt: h.prompt || null, cost_usd: h.cost_usd ?? null, took_s: h.took_s ?? null, created_at: h.created_at,
 });
 const publicRender = (r) => ({
   id: r.id, group_id: r.group_id || null, template_id: r.template_id, persona_id: r.persona_id || null, hybrid_id: r.hybrid_id || null,
@@ -86,6 +89,31 @@ async function runAnalysis(id, keepUserDirection, target) {
   const cur = db.get('templates', id);
   if (keepUserDirection && cur.brief?.source === 'user') { b.direction = cur.brief.direction; b.source = 'user'; }
   db.update('templates', id, { brief: b, analyzing: false });
+  runCharacters(id);
+}
+
+// Who could be replaced: SAM 3 finds every person/animal on frame 1, a vision model names them.
+async function runCharacters(id) {
+  db.update('templates', id, { characters_status: 'finding', characters_error: null });
+  try {
+    const r = await findCharacters(db.get('templates', id), DATA);
+    db.update('templates', id, { characters: r.characters, main_character: r.main_character, characters_status: 'done', characters_cost_usd: r.cost_usd });
+  } catch (e) {
+    console.error('[characters]', e);
+    db.update('templates', id, { characters_status: 'failed', characters_error: String(e?.message || e).slice(0, 300) });
+  }
+}
+
+// A hybrid that swaps someone other than the template's main character carries its own brief.
+function briefForCharacter(t, ci) {
+  const cs = t.characters || [];
+  if (ci == null || !cs[ci] || ci === t.main_character) return null;
+  const target = cs[ci].label;
+  const others = cs.filter((c) => c.index !== ci).map((c) => c.label);
+  return {
+    ...brief(t), main_subject: target, target_source: 'user', keep: others.slice(0, 6),
+    direction: `Replace only the ${target.replace(/^the /i, '')}.${others.length ? ` Keep ${others.join(', ')} exactly as they are.` : ''} Keep the rest of the scene exactly as in the original.`,
+  };
 }
 
 async function createTemplate(srcPath, { title, direction, target, room_id = null, created_by = null, parent_render_id = null, protect = false, source_url = null, source_start_s = null, source_id = null }) {
@@ -119,12 +147,15 @@ function createPersona(file) {
   return db.get('personas', id);
 }
 
-async function createHybrid({ template, persona, direction, notes, room_id = null, created_by = null, face_id = null }) {
+async function createHybrid({ template, persona, direction, notes, room_id = null, created_by = null, face_id = null, character = null }) {
   const id = newId();
+  const ci = Number.isInteger(character) ? character : null;
+  const own = briefForCharacter(template, ci);
   db.insert('hybrids', {
     id, template_id: template.id, persona_id: persona.id, face_id, room_id, created_by,
     status: template.brief?.main_subject ? 'queued' : 'analyzing',
-    direction: (direction ?? brief(template).direction ?? '').trim().slice(0, 400) || null,
+    character: ci, brief: own,
+    direction: (direction ?? (own || brief(template)).direction ?? '').trim().slice(0, 400) || null,
     notes: (notes || '').trim().slice(0, 300) || null, created_at: now(),
   });
   (async () => {
@@ -137,7 +168,7 @@ async function createHybrid({ template, persona, direction, notes, room_id = nul
 function createRender({ template, hybrid, engine, direction, room_id = null, created_by = null, price_cents = null, group_id = null }) {
   const r = db.insert('renders', {
     id: newId(), group_id, template_id: template.id, persona_id: hybrid.persona_id, hybrid_id: hybrid.id, face_id: hybrid.face_id || null,
-    engine, direction: (direction ?? brief(template).direction ?? '').trim().slice(0, 400) || null, status: 'queued',
+    engine, direction: (direction ?? (hybrid.brief ? hybrid.direction : brief(template).direction) ?? '').trim().slice(0, 400) || null, status: 'queued',
     est_cost_usd: estimateCost(template, engine), price_cents, room_id, created_by, created_at: now(), updated_at: now(),
   });
   startRender(db, r.id, DATA);
@@ -412,7 +443,8 @@ app.post('/api/rooms/:slug/sources/:id/template', inRoom(), wrap(async (req, res
 app.get('/api/rooms/:slug/templates/:id', inRoom(), (req, res) => {
   const t = db.get('templates', req.params.id);
   if (!t || (t.room_id && t.room_id !== req.room.id)) return bad(res, 404, 'Template not found');
-  res.json({ ...publicTemplate(t), source_trim: t.source_trim || null, made_here: t.room_id === req.room.id });
+  if (!t.characters_status && !t.analyzing && t.brief) runCharacters(t.id);
+  res.json({ ...publicTemplate(db.get('templates', t.id)), source_trim: t.source_trim || null, made_here: t.room_id === req.room.id });
 });
 app.post('/api/rooms/:slug/templates/link', inRoom(), wrap(async (req, res) => {
   const recent = db.where('templates', (t) => t.created_by === req.me.id && t.source_url && Date.now() - new Date(t.created_at) < 3600e3).length;
@@ -484,7 +516,9 @@ app.post('/api/rooms/:slug/hybrids', inRoom(), wrap(async (req, res) => {
   if (!p || p.status !== 'done') return bad(res, 409, 'Still preparing that face, try again in a moment');
   const recent = db.where('hybrids', (h) => h.created_by === req.me.id && Date.now() - new Date(h.created_at) < 3600e3).length;
   if (recent >= 20) return bad(res, 429, 'Slow down: 20 previews an hour');
-  const h = await createHybrid({ template: t, persona: p, notes: req.body?.notes, room_id: req.room.id, created_by: req.me.id, face_id: f.id });
+  const ci = req.body?.character == null || req.body.character === '' ? null : Number(req.body.character);
+  if (ci != null && !(t.characters || []).some((c) => c.index === ci)) return bad(res, 400, 'Pick someone in the video');
+  const h = await createHybrid({ template: t, persona: p, notes: req.body?.notes, room_id: req.room.id, created_by: req.me.id, face_id: f.id, character: ci });
   res.json(publicHybrid(h));
 }));
 app.post('/api/rooms/:slug/hybrids/:id/like', inRoom(), (req, res) => {
@@ -575,7 +609,7 @@ app.post('/api/hybrids', wrap(async (req, res) => {
   if (!t || t.status !== 'live') return bad(res, 404, 'Template not found');
   const p = db.get('personas', req.body?.persona_id);
   if (!p || p.status !== 'done') return bad(res, 409, 'Build the persona first.');
-  res.json(publicHybrid(await createHybrid({ template: t, persona: p, direction: req.body.direction, notes: req.body.notes })));
+  res.json(publicHybrid(await createHybrid({ template: t, persona: p, direction: req.body.direction, notes: req.body.notes, character: req.body.character == null ? null : Number(req.body.character) })));
 }));
 app.get('/api/hybrids/:id', (req, res) => { const h = db.get('hybrids', req.params.id); h ? res.json(publicHybrid(h)) : bad(res, 404, 'Hybrid not found'); });
 app.post('/api/renders', (req, res) => {
@@ -608,6 +642,7 @@ for (const h of db.list('hybrids')) if (!['done', 'failed'].includes(h.status)) 
 for (const f of db.list('faces')) if (f.kind === 'self' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // selfies no longer wait on a phone check
 for (const f of db.list('faces')) if (f.kind === 'member' && f.status === 'pending') db.update('faces', f.id, { status: 'approved' }); // member faces no longer wait for consent
 for (const t of db.list('templates')) if (t.analyzing) db.update('templates', t.id, { analyzing: false });
+for (const t of db.list('templates')) if (t.characters_status === 'finding') db.update('templates', t.id, { characters_status: null });
 for (const r of db.list('renders')) if (!['done', 'failed', 'preview_ready'].includes(r.status)) {
   db.update('renders', r.id, { status: 'failed', error: `Server restarted mid-render${r.fal_request_id ? ` (fal request ${r.fal_request_id} may still finish on fal)` : ''}` });
   events.emit('render:failed', r.id);

@@ -88,6 +88,16 @@ textarea.field{height:auto;min-height:84px;padding:14px 16px;resize:vertical;fon
 .tl-win .h.l{left:-3px;border-radius:12px 0 0 12px}.tl-win .h.r{right:-3px;border-radius:0 12px 12px 0}
 .tfield{width:64px;height:30px;padding:0 6px;border-radius:8px;border:1px solid #ffffff1f;background:#1b1b21;color:var(--text);font:inherit;font-variant-numeric:tabular-nums;text-align:center}
 .tfield:focus{outline:none;border-color:var(--accent)}
+.cast-frame{position:relative;width:100%;border-radius:14px;overflow:hidden;background:#000}
+.cast-frame img{display:block;width:100%;height:100%;object-fit:cover}
+.cast-mask{position:absolute;inset:0;background:var(--accent);opacity:.38;pointer-events:none;-webkit-mask-size:100% 100%;mask-size:100% 100%;mask-mode:luminance}
+.cast-pick{position:absolute;border:0;border-radius:50%;background:transparent;padding:0;cursor:pointer}
+.cast-pick i{position:absolute;left:50%;top:-2px;transform:translate(-50%,-50%);min-width:24px;height:24px;padding:0 6px;border-radius:12px;background:#141418;color:#fff;font:700 13px/24px inherit;font-style:normal;box-shadow:0 0 0 2px #ffffffb3}
+.cast-pick.on{border:3px solid var(--accent);box-shadow:0 0 0 2px #0006}
+.cast-pick.on i{background:var(--accent);color:#141a00;box-shadow:none}
+.cast-list{display:flex;flex-wrap:wrap;gap:6px}
+.cast-list button{height:32px;padding:0 12px;border-radius:16px;border:1px solid #ffffff26;background:#1b1b21;color:var(--text);font:600 13px inherit;cursor:pointer}
+.cast-list button.on{background:var(--accent);color:#141a00;border-color:var(--accent)}
 .tl-ph{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}
 .ov{position:relative;height:16px;border-radius:8px;background:#22222a;touch-action:none}
 .ov i{position:absolute;top:3px;bottom:3px;background:var(--accent);border-radius:4px}
@@ -187,7 +197,8 @@ function live() {
   if (document.querySelector('.sheet')) return refreshSheet?.();
   if (['home', 'frame', 'result', 'wallet'].includes(v)) render(true);
   if (v === 'who') paintFaces();
-  if (v === 'check' && R.templates?.[location.hash.split('/')[1]]?.analyzing !== false) refreshCheck();
+  const ct = R.templates?.[location.hash.split('/')[1]];
+  if (v === 'check' && (ct?.analyzing !== false || !['done', 'failed'].includes(ct?.characters_status))) refreshCheck();
 }
 
 async function render(fromPoll = false) {
@@ -559,6 +570,7 @@ async function viewCheck(id) {
   $app.innerHTML = `
     ${header(t.title, '#pick')}
     <video class="media" src="${esc(t.clip_url)}" poster="${esc(t.frame_url)}" playsinline muted autoplay loop></video>
+    <section class="card col" id="cast" style="gap:12px" hidden></section>
     <section class="card col" id="score" style="gap:12px"></section>
     <section class="card col" id="brief" style="gap:10px"></section>
     <div class="col fab" style="gap:8px"><button class="btn" id="use">Use this template</button>
@@ -570,6 +582,34 @@ async function refreshCheck() {
   const id = location.hash.split('/')[1];
   try { const t = await api('GET', `/api/rooms/${R.slug}/templates/${id}`); R.templates[t.id] = t; if (R.view === 'check') paintCheck(t); } catch {}
 }
+// Who gets swapped: everyone SAM 3 found on frame 1, circled; tap one (or its chip) to pick.
+const castChoice = (t) => {
+  const cs = t.characters || [];
+  const c = R.cast?.[t.id];
+  if (c != null && cs.some((x) => x.index === c)) return c;
+  return t.main_character ?? (cs.length ? 0 : null);
+};
+function paintCast(t) {
+  const el = $app.querySelector('#cast'); if (!el) return;
+  const cs = t.characters || [];
+  if (t.characters_status === 'failed' || (t.characters_status === 'done' && !cs.length)) { el.hidden = true; return; }
+  el.hidden = false;
+  if (t.characters_status !== 'done') { el.innerHTML = '<div class="row"><span class="spin"></span><b>Finding who can be swapped…</b></div>'; return; }
+  const sel = castChoice(t), cur = cs.find((c) => c.index === sel);
+  const pad = 0.1, pct = (n) => `${(n * 100).toFixed(2)}%`;
+  el.innerHTML = `
+    <div class="row"><span class="label grow">Who gets swapped?</span>${cs.length > 1 ? '<span class="small muted">Tap someone</span>' : ''}</div>
+    <div class="cast-frame" style="aspect-ratio:${t.width}/${t.height}"><img src="${esc(t.frame_url)}" alt="">
+      ${cur?.mask_url ? `<div class="cast-mask" style="-webkit-mask-image:url('${esc(cur.mask_url)}');mask-image:url('${esc(cur.mask_url)}')"></div>` : ''}
+      ${[...cs].sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h).map((c) => { const b = c.box, px = b.w * pad, py = b.h * pad; // small ones on top so they stay tappable
+        return `<button class="cast-pick${c.index === sel ? ' on' : ''}" data-i="${c.index}" aria-label="${esc(c.label)}"
+          style="left:${pct(b.x - px)};top:${pct(b.y - py)};width:${pct(b.w + 2 * px)};height:${pct(b.h + 2 * py)}"><i>${c.index + 1}</i></button>`; }).join('')}
+    </div>
+    <div class="cast-list">${cs.map((c) => `<button class="${c.index === sel ? 'on' : ''}" data-i="${c.index}">${c.index + 1} · ${esc(c.label)}</button>`).join('')}</div>`;
+  el.querySelectorAll('[data-i]').forEach((b) => b.addEventListener('click', () => {
+    (R.cast ||= {})[t.id] = Number(b.dataset.i); paintCheck(t);
+  }));
+}
 function paintCheck(t) {
   const box = $app.querySelector('#score'); if (!box) return;
   const u = t.usability || {};
@@ -579,11 +619,14 @@ function paintCheck(t) {
        <div class="col" style="gap:8px">${u.checks.map((c) => `<div class="row small" style="gap:10px">${CHECK_ICON[c.state]}<span>${esc(c.label)}</span></div>`).join('')}</div>
        ${u.tip ? `<span class="small muted">${esc(u.tip)}</span>` : ''}`
     : `<div class="row"><span class="spin"></span><b>Checking the template…</b></div>`;
+  paintCast(t);
   const b = t.brief || {};
+  const pickedChar = castChoice(t) != null ? t.characters[castChoice(t)] : null;
+  const swapped = pickedChar && castChoice(t) !== t.main_character ? pickedChar.label : b.main_subject;
   const bb = $app.querySelector('#brief');
   bb.innerHTML = `
-    <div class="row"><span class="grow col" style="gap:2px"><span class="label">Gets swapped</span><span>${b.main_subject ? esc(b.main_subject) : '<span class="muted">…</span>'}</span></span>
-      ${t.made_here ? '<button class="btn ghost sm" id="chg" style="width:auto;padding:0 14px">Change</button>' : ''}</div>
+    <div class="row"><span class="grow col" style="gap:2px"><span class="label">Gets swapped</span><span>${swapped ? esc(swapped) : '<span class="muted">…</span>'}</span></span>
+      ${t.made_here && !t.characters?.length ? '<button class="btn ghost sm" id="chg" style="width:auto;padding:0 14px">Change</button>' : ''}</div>
     ${b.keep?.length ? `<div class="col" style="gap:6px"><span class="label">Kept</span><div class="row" style="flex-wrap:wrap;gap:6px">${b.keep.map((k) => `<span class="chip" style="height:30px;font-weight:600;font-size:13px">${esc(k)}</span>`).join('')}</div></div>` : ''}`;
   bb.querySelector('#chg')?.addEventListener('click', () => openSheet(`
     <h2 style="margin:0;font-size:22px">Who gets swapped?</h2>
@@ -607,7 +650,7 @@ async function viewWho(tplId) {
   if (!t) { toast('Template not found', true); return go('pick'); }
   $app.innerHTML = `
     ${header('Who’s going in?', `#check/${t.id}`)}
-    <a class="row card" href="#check/${t.id}" style="padding:10px;text-decoration:none;color:var(--text)"><img src="${esc(t.thumb_url)}" alt="" style="width:56px;height:72px;border-radius:10px;object-fit:cover"><b class="grow">${esc(t.title)}</b>${t.usability?.status === 'done' ? `<span class="chip" style="color:${scoreTone(t.usability.score)}">${t.usability.score} · ${esc(t.usability.label)}</span>` : ''}</a>
+    <a class="row card" href="#check/${t.id}" style="padding:10px;text-decoration:none;color:var(--text)"><img src="${esc(t.thumb_url)}" alt="" style="width:56px;height:72px;border-radius:10px;object-fit:cover"><span class="grow col" style="gap:2px"><b>${esc(t.title)}</b>${castChoice(t) != null && t.characters?.length > 1 ? `<span class="small muted">Swapping ${esc(t.characters.find((c) => c.index === castChoice(t))?.label || '')}</span>` : ''}</span>${t.usability?.status === 'done' ? `<span class="chip" style="color:${scoreTone(t.usability.score)}">${t.usability.score} · ${esc(t.usability.label)}</span>` : ''}</a>
     <div class="faces" id="faces"></div>
     <div class="split"><button class="btn ghost sm" id="selfie">Take a selfie</button><button class="btn ghost sm" id="addSomeone">Add someone</button></div>
     <textarea id="note" class="field" placeholder="Note (optional)" maxlength="300"></textarea>
@@ -620,7 +663,7 @@ async function viewWho(tplId) {
   $app.querySelector('#addSomeone').onclick = () => addSomeoneSheet();
   const btn = $app.querySelector('#go');
   btn.onclick = () => act(btn, async () => {
-    const h = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: t.id, face_id: picked, notes: $app.querySelector('#note').value });
+    const h = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: t.id, face_id: picked, character: castChoice(t) ?? undefined, notes: $app.querySelector('#note').value });
     await load(); go(`frame/${h.id}`);
   });
 }
@@ -710,7 +753,7 @@ function viewFrame(id) {
          <span class="small muted" style="text-align:center">${left === 0 ? 'Daily limit reached' : `From ${esc(s.room.name)}’s pool${left != null ? ` · ${left} left today` : ''}`}</span></div>`}`;
   $app.querySelector('#like').onclick = (e) => act(e.currentTarget, async () => { R.state = await api('POST', `/api/rooms/${R.slug}/hybrids/${h.id}/like`); render(true); });
   const redo = (btn, notes) => act(btn, async () => {
-    const n = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: h.template_id, face_id: h.face_id, notes });
+    const n = await api('POST', `/api/rooms/${R.slug}/hybrids`, { template_id: h.template_id, face_id: h.face_id, character: h.character ?? undefined, notes });
     await load(); closeSheet(); go(`frame/${n.id}`);
   });
   $app.querySelector('#again').onclick = (e) => redo(e.currentTarget, h.notes || '');
