@@ -392,7 +392,7 @@ function viewHome() {
   const asks = s.faces.filter((f) => f.kind === 'member' && f.status === 'pending' && f.subject_member_id === me.id);
   $app.innerHTML = `
     <header class="row">
-      <div class="grow col" style="gap:4px"><span style="font-size:22px;font-weight:900;letter-spacing:-.02em">${esc(s.room.name)}</span>
+      <div class="grow col" style="gap:4px"><a id="goHome" href="/" style="display:inline-flex;align-items:center;gap:4px;text-decoration:none;color:var(--text);font-size:22px;font-weight:900;letter-spacing:-.02em;width:fit-content" aria-label="Back to all rooms" title="Back to all rooms">${ICON.back}<span>${esc(s.room.name)}</span></a>
         <button class="avs" id="people" style="background:none;border:0;padding:0" aria-label="Invite">${s.members.slice(0, 7).map((m) => avatar(m)).join('')}<span class="av" style="background:var(--panel);color:var(--text);border-color:var(--bg)">+</span></button></div>
       <div class="row" style="gap:6px">${(CFG?.google_auth || CFG?.phone_auth) && !userToken() ? `<button id="saveRooms" class="chip" style="padding:6px 10px">Sign in</button>` : ''}${walletChip()}</div>
     </header>
@@ -428,6 +428,7 @@ function viewHome() {
           <div class="split"><button class="btn ghost sm" data-remix="${r.id}">Remix</button><button class="btn light sm" data-share="${r.id}">${ICON.share} Share</button></div>
         </article>`).join('') : `<div class="empty">No memes yet</div>`}
     </section>`;
+  $app.querySelector('#goHome').onclick = (e) => { e.preventDefault(); history.pushState(null, '', '/'); route(); };
   $app.querySelector('#people').onclick = () => inviteSheet();
   $app.querySelector('#saveRooms')?.addEventListener('click', () => authSheet({ onDone: () => render(true) }));
   $app.querySelector('#new').onclick = () => setDraft(null);
