@@ -227,8 +227,13 @@ const go = (hash) => { location.hash = hash; };
 const roomUrl = (slug = R.slug) => `${location.origin}/r/${encodeURIComponent(slug)}`;
 
 async function load() {
-  try { R.state = await api('GET', `/api/rooms/${R.slug}`); }
-  catch (e) {
+  try {
+    const next = await api('GET', `/api/rooms/${R.slug}`);
+    const sig = JSON.stringify(next);
+    const changed = sig !== R.stateSig;
+    R.state = next; R.stateSig = sig;
+    return changed;
+  } catch (e) {
     if (e.status === 401 || e.status === 404) { store.del(`bloop:tok:${R.slug}`); delete mem[R.slug]; if (e.status === 404) { history.replaceState(null, '', '/'); } return route(); }
     throw e;
   }
@@ -237,15 +242,16 @@ function startPolling() {
   clearInterval(R.poll);
   R.poll = setInterval(async () => {
     if (!R.slug || !tokenFor(R.slug) || document.hidden) return;
-    try { await load(); live(); } catch {}
+    try { const changed = await load(); live(changed); } catch {}
   }, 2500);
 }
-// Re-render views without text inputs; views with inputs refresh only their live parts.
-function live() {
+// Re-render views without text inputs; skip DOM wipes when nothing changed or a video is playing.
+function live(changed = true) {
   const v = R.view;
   if (document.querySelector('.sheet')) return refreshSheet?.();
-  if (['home', 'frame', 'result', 'wallet'].includes(v)) render(true);
-  if (v === 'who') paintFaces();
+  const playingVideo = [...$app.querySelectorAll('video')].some((el) => !el.paused && !el.ended);
+  if (['home', 'frame', 'result', 'wallet'].includes(v) && changed && !playingVideo) render(true);
+  if (v === 'who' && changed) paintFaces();
   const ct = R.templates?.[location.hash.split('/')[1]];
   if (v === 'check' && (ct?.analyzing !== false || !['done', 'failed'].includes(ct?.characters_status))) refreshCheck();
 }
@@ -849,8 +855,8 @@ function viewFrame(id) {
     ${h.image_url && !['done', 'failed'].includes(h.status) ? '<div class="row small muted"><span class="spin"></span>Making the middle and end frames so the face holds up through the whole video…</div>' : ''}
     ${h.image_url && h.stills?.length ? `<section class="col" style="gap:8px"><span class="label">The video has to match these</span><div class="stills">
       ${[{ status: 'done', image_url: h.image_url, label: 'Start' }, ...h.stills.map((k, i) => ({ ...k, label: i === h.stills.length - 1 ? 'End' : 'Middle' }))].map((k) => `<figure>
-        ${k.status === 'done' && k.image_url ? `<img src="${esc(k.image_url)}" alt="">` : k.status === 'failed' ? `<div class="ph" title="${esc(k.error || '')}">✕</div>` : '<div class="ph"><span class="spin"></span></div>'}
-        <span>${k.label}${k.status === 'failed' ? ' · skipped' : ''}</span></figure>`).join('')}</div></section>` : ''}
+        ${k.status === 'done' && k.image_url ? `<img src="${esc(k.image_url)}" alt="">` : (k.status === 'failed' || k.status === 'skipped') ? `<div class="ph" title="${esc(k.error || '')}">✕</div>` : '<div class="ph"><span class="spin"></span></div>'}
+        <span>${k.label}${(k.status === 'failed' || k.status === 'skipped') ? ' · skipped' : ''}</span></figure>`).join('')}</div></section>` : ''}
     <div class="row">${avatar(member(h.created_by))}<span class="grow small"><b>${esc(memberName(h.created_by))}</b> <span class="muted">· ${esc(h.face?.label || '')}${h.notes ? ` · “${esc(h.notes)}”` : ''}</span></span>
       <button class="like${liked ? ' on' : ''}" id="like">${ICON.heart}${h.likes.length || ''}</button></div>
     ${h.likes.length ? `<div class="row small muted"><span class="avs">${h.likes.map((m) => avatar(member(m), 22)).join('')}</span>${h.likes.map(memberName).join(', ')}</div>` : ''}
